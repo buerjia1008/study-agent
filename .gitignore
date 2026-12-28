@@ -1,0 +1,38 @@
+# secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# local copies from the live campus platform — never publish
+snapshot/
+data/raw/
+data/private/
+data/tmp-*.json
+data/*.db
+data/*.db-*
+eval/last-report.json
+
+# runtime
+node_modules/
+.next/
+out/
+dist/
+coverage/
+*.log
+.DS_Store
+Thumbs.db
+
+# python
+__pycache__/
+.venv/
+venv/
+*.pyc
+
+# editor
+.idea/
+.vscode/
+
+# Next.js generated agent notes
+AGENTS.md

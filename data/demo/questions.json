@@ -1,0 +1,14 @@
+[
+  {"id":"q-dav-1","course":"数据分析与可视化","chapter":"第1章 数据分析概述","kp":"分析流程","type":"single","difficulty":1,"stem":"数据分析流程中，清洗数据通常紧挨着哪一步之后？","options":{"A":"可视化表达","B":"收集数据","C":"结论复核","D":"建模完成之后"},"answer":"B","explanation":"一般顺序是提出问题、收集数据，然后清洗，再做探索性分析。"},
+  {"id":"q-dav-2","course":"数据分析与可视化","chapter":"第2章 表格数据处理","kp":"整洁数据","type":"judge","difficulty":1,"stem":"一张分析用表应当尽量做到一行一条观测、一列一个变量。","options":{"A":"正确","B":"错误"},"answer":"正确","explanation":"这是整洁数据的基本要求，便于筛选、分组和连接。"},
+  {"id":"q-dav-3","course":"数据分析与可视化","chapter":"第3章 缺失值与异常值","kp":"缺失值","type":"single","difficulty":2,"stem":"处理缺失值时，下列做法更稳妥的是？","options":{"A":"一律填零","B":"先判断缺失机制再选择删除或填补","C":"直接删除所有含缺失的行","D":"用最大值填补所有缺失"},"answer":"B","explanation":"缺失机制不同，处理策略也不同，不能一律填零。"},
+  {"id":"q-dav-4","course":"数据分析与可视化","chapter":"第4章 可视化原则","kp":"图表选择","type":"single","difficulty":1,"stem":"比较不同班级平均分，优先选择哪种图？","options":{"A":"折线图","B":"柱状图","C":"散点图","D":"饼图"},"answer":"B","explanation":"类别比较优先用柱状图。"},
+  {"id":"q-dav-5","course":"数据分析与可视化","chapter":"第6章 相关与因果","kp":"相关与因果","type":"judge","difficulty":2,"stem":"两个变量相关系数很高，就可以直接写成因果关系。","options":{"A":"正确","B":"错误"},"answer":"错误","explanation":"相关不等于因果，还可能有共同原因或反向因果。"},
+  {"id":"q-dav-6","course":"数据分析与可视化","chapter":"第5章 交互式数据应用","kp":"应用要素","type":"multi","difficulty":2,"stem":"一个课程用的交互式数据应用至少应包含哪些内容？","options":{"A":"数据来源说明","B":"筛选控件","C":"主图表","D":"无权限暴露全部原始明细"},"answer":"A;B;C","explanation":"应用需要来源、筛选和主图表；原始明细不能无权限暴露。"},
+  {"id":"q-mgmt-1","course":"管理学原理","chapter":"第1章 管理与组织","kp":"管理职能","type":"single","difficulty":1,"stem":"检查结果并纠正偏差，对应哪一项管理职能？","options":{"A":"计划","B":"组织","C":"领导","D":"控制"},"answer":"D","explanation":"控制职能负责检查结果并纠正偏差。"},
+  {"id":"q-mgmt-2","course":"管理学原理","chapter":"第2章 决策","kp":"决策过程","type":"single","difficulty":2,"stem":"小组决策时，比较稳妥的第一步是？","options":{"A":"先争论用什么工具","B":"先界定要解决的问题","C":"先投票选组长","D":"先写结论"},"answer":"B","explanation":"决策过程从界定问题开始。"},
+  {"id":"q-prob-1","course":"概率论与数理统计","chapter":"第1章 随机事件","kp":"古典概型","type":"single","difficulty":1,"stem":"古典概型成立需要满足什么条件？","options":{"A":"样本空间无限","B":"结果有限且等可能","C":"事件必须互斥","D":"必须先做假设检验"},"answer":"B","explanation":"古典概型要求有限样本空间且基本结果等可能。"},
+  {"id":"q-prob-2","course":"概率论与数理统计","chapter":"第2章 条件概率","kp":"独立性","type":"judge","difficulty":2,"stem":"互斥事件一定相互独立。","options":{"A":"正确","B":"错误"},"answer":"错误","explanation":"概率为正的互斥事件通常不独立。"},
+  {"id":"q-cell-1","course":"细胞生物学","chapter":"第1章 细胞概述","kp":"细胞结构","type":"single","difficulty":1,"stem":"真核细胞区别于原核细胞的重要特征是？","options":{"A":"没有细胞膜","B":"有核膜包被的细胞核","C":"没有遗传物质","D":"不能进行代谢"},"answer":"B","explanation":"真核细胞有以核膜包被的细胞核。"},
+  {"id":"q-cell-2","course":"细胞生物学","chapter":"第2章 细胞膜","kp":"流动镶嵌模型","type":"judge","difficulty":2,"stem":"流动镶嵌模型认为膜脂和膜蛋白都可以侧向运动。","options":{"A":"正确","B":"错误"},"answer":"正确","explanation":"膜具有流动性，脂和蛋白可以侧向运动。"}
+]
