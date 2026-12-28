@@ -10,14 +10,35 @@
     "seed": "node scripts/seed.mjs",
     "eval": "node scripts/run-eval.mjs",
     "test": "node --test tests/*.test.mjs",
-    "mcp": "python mcp/server.py"
+    "mcp": "node mcp/academic.mjs",
+    "desktop": "node desktop/launcher.mjs",
+    "mcp:academic": "node mcp/academic.mjs",
+    "mcp:smart-tools": "node mcp/smart-tools.mjs"
   },
   "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.3",
+    "adm-zip": "^0.6.1",
+    "docx": "^9.21.0",
+    "iconv-lite": "^0.7.3",
+    "katex": "^0.19.4",
+    "lucide-react": "^1.96.0",
+    "mammoth": "^1.13.1",
+    "mdast-util-from-markdown": "^2.1.0",
+    "mdast-util-gfm": "^3.1.0",
+    "micromark-extension-gfm": "^3.0.0",
     "next": "^16.1.1",
+    "parse5": "^8.1.1",
     "react": "^19.2.3",
-    "react-dom": "^19.2.3"
+    "react-dom": "^19.2.3",
+    "react-markdown": "^10.1.0",
+    "rehype-katex": "^7.0.1",
+    "remark-gfm": "^4.0.1",
+    "remark-math": "^6.0.0",
+    "sharp": "^0.35.6",
+    "zod": "^4.6.7"
   },
   "devDependencies": {
+    "@types/adm-zip": "^0.5.8",
     "@types/node": "^20.19.39",
     "@types/react": "^19.2.14",
     "@types/react-dom": "^19.2.3",

@@ -36,3 +36,13 @@ venv/
 
 # Next.js generated agent notes
 AGENTS.md
+
+# runtime data
+data/*.sqlite*
+data/uploads/
+data/cache/
+desktop/release/
+release/
+
+*.tsbuildinfo
+data/*.backup-*

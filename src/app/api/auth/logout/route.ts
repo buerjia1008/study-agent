@@ -1,8 +1,13 @@
-import { NextResponse } from "next/server";
-import { sessionCookieName } from "@/lib/auth";
+import { checkOrigin, clearCookie, errorResponse, json } from "@/lib/platform/http";
 
-export async function POST() {
-  const res = NextResponse.json({ ok: true });
-  res.cookies.set(sessionCookieName(), "", { httpOnly: true, path: "/", maxAge: 0 });
-  return res;
+export const runtime = "nodejs";
+export const dynamic = "force-dynamic";
+
+export async function POST(req: Request) {
+  try {
+    checkOrigin(req);
+    return json({ ok: true }, 200, { "Set-Cookie": clearCookie(req) });
+  } catch (e) {
+    return errorResponse(e);
+  }
 }
