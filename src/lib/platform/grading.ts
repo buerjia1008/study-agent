@@ -26,8 +26,11 @@ const privacyHandlers: Handlers = {
       const assessment = assessments.get(attempt.assessment_id);
       if (!assessment || !resultVisible(u, "assessment", assessment, attempt)) continue;
       const qs = parse<Row[]>(assessment.questions_json, []);
-      for (const r of parse<Row[]>(attempt.results_json, [])) {
-        if (r.correct == null) continue;
+      const grading = parse<Row>(attempt.grading_json, {});
+      const results: Row[] = Array.isArray(grading?.items) ? grading.items : parse<Row[]>(attempt.results_json, []);
+      for (const r of results) {
+        if (r.score == null || (r.correct == null && r.source !== "manual")) continue;
+        if (r.source === "pending" || r.source === "ai") continue;
         const q = qs.find((x) => x.id === r.question_id);
         if (q) observations.push({ chapter: q.chapter || "", kp: q.kp || "", value: r.max_score ? (100 * r.score) / r.max_score : 0 });
       }

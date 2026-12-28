@@ -9,7 +9,7 @@ import { listFiles, readUnits, removeFile } from "./files";
 import { installPack, loadPacks, type Pack } from "./sources";
 import { scheduleEmbedding } from "./rag";
 import { isValidKnowledge, normalizeKnowledge, standardChapter } from "./knowledge";
-import { questionFromRow } from "./questions";
+import { isSelfAssessment, questionFromRow, resultVisible } from "./questions";
 import {
   avg, bool, canSeeTask, classView, directCourseStudents, ids, int, marks, must, num, ok, round,
   taskClassIds, teachingClasses, text, uniq, userName, type Handlers,
@@ -616,9 +616,13 @@ function collectMastery(u: User, courseId: string): { chapter: string; kp: strin
     const assessment = assessments.get(a.assessment_id);
     if (!assessment) continue;
     if (u.role === "teacher" && !canSeeTask(u, "assessment", assessment)) continue;
+    if (u.role === "student" && !resultVisible(u, "assessment", assessment, a)) continue;
     const qs = parse<Row[]>(a.questions_json, []);
-    for (const r of parse<Row[]>(a.results_json, [])) {
-      if (r.correct == null) continue;
+    const grading = parse<Row>(a.grading_json, {});
+    const results: Row[] = Array.isArray(grading?.items) ? grading.items : parse<Row[]>(a.results_json, []);
+    for (const r of results) {
+      if (r.score == null || (r.correct == null && r.source !== "manual")) continue;
+      if (r.source === "pending" || r.source === "ai") continue;
       const q = qs.find((x) => x.id === r.question_id);
       if (q) out.push({ chapter: q.chapter || "", kp: q.kp || "", value: r.max_score ? (100 * r.score) / r.max_score : 0 });
     }
@@ -672,37 +676,59 @@ function classCourseRows(u: User, classId: string): Row[] {
   ).filter((c) => accessible.has(c.id));
 }
 
+function studentClassTasks(u: User, kind: "homework" | "assessment", classId: string, studentId: string, cids: string[]): Row[] {
+  if (!cids.length) return [];
+  const table = kind === "homework" ? "homework" : "assessments";
+  const links = kind === "homework" ? "homework_classes" : "assessment_classes";
+  const column = kind === "homework" ? "homework_id" : "assessment_id";
+  return all(
+    `SELECT t.* FROM ${table} t
+     WHERE t.status<>'draft' AND t.course_id IN (${marks(cids)})
+       AND (
+         EXISTS(SELECT 1 FROM ${links} l WHERE l.${column}=t.id AND l.class_id=?)
+         OR EXISTS(
+           SELECT 1 FROM course_members cm
+           WHERE cm.course_id=t.course_id AND cm.user_id=? AND cm.role='student'
+             AND cm.status='approved' AND (cm.class_id IS NULL OR cm.class_id='')
+         )
+       )
+     ORDER BY t.created_at DESC`,
+    [...cids, classId, studentId],
+  ).filter((t) => {
+    if (kind === "assessment" && (t.kind === "practice" || isSelfAssessment(t))) return false;
+    if (u.role === "teacher" && !canSeeTask(u, kind, t)) return false;
+    const blocked = get(
+      "SELECT 1 FROM course_members WHERE course_id=? AND user_id=? AND role='student' AND status<>'approved'",
+      [t.course_id, studentId],
+    );
+    return !blocked;
+  });
+}
+
 function studentClassStats(u: User, classId: string, studentId: string): Row {
   const courses = classCourseRows(u, classId);
   const cids = courses.map((c) => c.id);
   if (!cids.length)
     return { homework_submitted: 0, homework_total: 0, homework_graded: 0, avg_score: null, assessment_completed: 0, assessment_total: 0, assessment_avg: null, progress: 0, wrong_count: 0 };
-  const hw = all(
-    `SELECT h.* FROM homework h JOIN homework_classes hc ON hc.homework_id=h.id
-     WHERE hc.class_id=? AND h.status<>'draft' AND h.course_id IN (${marks(cids)})`,
-    [classId, ...cids],
-  );
+  const hw = studentClassTasks(u, "homework", classId, studentId, cids);
   const scores: number[] = [];
   let submitted = 0, graded = 0;
   for (const h of hw) {
-    const s = get("SELECT status,score FROM submissions WHERE homework_id=? AND user_id=?", [h.id, studentId]);
+    const s = get("SELECT * FROM submissions WHERE homework_id=? AND user_id=?", [h.id, studentId]);
     if (s && ["submitted", "graded"].includes(s.status)) submitted++;
-    if (s?.status === "graded" && s.score != null) {
+    if (s?.status === "graded" && s.score != null && (u.role !== "student" || resultVisible(u, "homework", h, s))) {
       graded++;
       scores.push((Number(s.score) / Number(h.max_score || 100)) * 100);
     }
   }
-  const assessments = all(
-    `SELECT a.id FROM assessments a JOIN assessment_classes ac ON ac.assessment_id=a.id
-     WHERE ac.class_id=? AND a.status<>'draft' AND a.course_id IN (${marks(cids)})`,
-    [classId, ...cids],
-  );
+  const assessments = studentClassTasks(u, "assessment", classId, studentId, cids);
   let completed = 0;
   const ascores: number[] = [];
   for (const a of assessments) {
     const t = get("SELECT * FROM attempts WHERE assessment_id=? AND user_id=? ORDER BY started_at DESC LIMIT 1", [a.id, studentId]);
     if (t && t.status !== "in_progress") completed++;
-    if (t?.status === "graded" && t.score != null) ascores.push(Number(t.score));
+    if (t?.status === "graded" && t.score != null && (u.role !== "student" || resultVisible(u, "assessment", a, t)))
+      ascores.push(Number(t.score));
   }
   const totalFiles = get(`SELECT COUNT(*) n FROM files WHERE kind='course' AND visibility='course' AND course_id IN (${marks(cids)})`, cids)!.n;
   const readFiles = get(
@@ -984,30 +1010,31 @@ export const classHandlers: Handlers = {
     if (!s) return fail("该学生不在班级中", 404);
     const courses = classCourseRows(u, c.id);
     const cids = courses.map((x) => x.id);
-    const homework = cids.length
-      ? all(
-          `SELECT h.id,h.title,h.course_id,h.due_at,h.max_score,co.name AS course_name,
-                  s.id AS submission_id,s.status,s.score,s.feedback,s.late,s.submitted_at
-           FROM homework h JOIN homework_classes hc ON hc.homework_id=h.id
-           JOIN courses co ON co.id=h.course_id
-           LEFT JOIN submissions s ON s.homework_id=h.id AND s.user_id=?
-           WHERE hc.class_id=? AND h.status<>'draft' AND h.course_id IN (${marks(cids)})
-           ORDER BY h.created_at DESC`,
-          [id, c.id, ...cids],
-        ).map((h) => h.status === "draft" ? { ...h, submission_id: null, feedback: "", submitted_at: null } : h)
-      : [];
-    const assessments = cids.length
-      ? all(
-          `SELECT a.id,a.title,a.kind,a.course_id,co.name AS course_name,
-                  t.id AS attempt_id,t.score,t.status,t.submitted_at
-           FROM assessments a JOIN assessment_classes ac ON ac.assessment_id=a.id
-           JOIN courses co ON co.id=a.course_id
-           LEFT JOIN attempts t ON t.id=(SELECT t2.id FROM attempts t2 WHERE t2.assessment_id=a.id AND t2.user_id=? ORDER BY t2.started_at DESC LIMIT 1)
-           WHERE ac.class_id=? AND a.status<>'draft' AND a.course_id IN (${marks(cids)})
-           ORDER BY a.created_at DESC`,
-          [id, c.id, ...cids],
-        )
-      : [];
+    const courseNames = new Map(courses.map((co) => [co.id, co.name]));
+    const homework = studentClassTasks(u, "homework", c.id, id, cids).map((h) => {
+      const sub = get("SELECT * FROM submissions WHERE homework_id=? AND user_id=?", [h.id, id]);
+      const draft = sub?.status === "draft";
+      return {
+        id: h.id, title: h.title, course_id: h.course_id, due_at: h.due_at, max_score: h.max_score,
+        course_name: courseNames.get(h.course_id),
+        submission_id: draft ? null : sub?.id ?? null,
+        status: sub?.status ?? null,
+        score: draft ? null : sub?.score ?? null,
+        feedback: draft ? "" : sub?.feedback ?? null,
+        late: draft ? null : sub?.late ?? null,
+        submitted_at: draft ? null : sub?.submitted_at ?? null,
+        released_at: sub?.released_at ?? null,
+      };
+    });
+    const assessments = studentClassTasks(u, "assessment", c.id, id, cids).map((a) => {
+      const t = get("SELECT * FROM attempts WHERE assessment_id=? AND user_id=? ORDER BY started_at DESC LIMIT 1", [a.id, id]);
+      return {
+        id: a.id, title: a.title, kind: a.kind, course_id: a.course_id,
+        course_name: courseNames.get(a.course_id),
+        attempt_id: t?.id ?? null, score: t?.score ?? null, status: t?.status ?? null,
+        submitted_at: t?.submitted_at ?? null, released_at: t?.released_at ?? null,
+      };
+    });
     const activity = cids.length
       ? all(
           `SELECT * FROM activity WHERE user_id=? AND course_id IN (${marks(cids)})
