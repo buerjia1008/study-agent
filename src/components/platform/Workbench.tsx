@@ -24,6 +24,8 @@ import FilePreview from "../shared/FilePreview";
 import { AppContext, type AgentContext, type AppContextValue, type AskOptions } from "./context";
 import "./global-agent.css";
 import Dashboard from "./Dashboard";
+import Enrollment from "./Enrollment";
+import Grades from "./Grades";
 import { CourseCenter, CourseDetail } from "./Courses";
 import LibraryView from "./Library";
 import Classes from "./Classes";
@@ -94,7 +96,7 @@ const viewTitles: Record<string, string> = {
   homework: "作业", assessment: "测评中心", questions: "题库", classes: "班级",
   analytics: "学习分析", wrong: "错题本", notes: "笔记与卡片", calendar: "学习计划",
   discussions: "课程讨论", announcements: "公告", agent: "智能助手", browser: "学术浏览",
-  tools: "学习工具", settings: "个人设置", admin: "用户管理",
+  tools: "学习工具", settings: "个人设置", admin: "平台管理", enrollment: "选课与审核", grades: "批阅与成绩",
 };
 
 function snippet(value: string, query: string) {
@@ -455,6 +457,7 @@ export default function Workbench() {
     {
       items: [
         { label: "课程概览", view: "course", icon: Home, params: { id: courseId }, match: (v, p) => v === "course" && !p.tab },
+        { label: staff ? "课程审核" : "选课与申请", view: "enrollment", icon: CheckCheck, params: c },
       ],
     },
     {
@@ -478,6 +481,7 @@ export default function Workbench() {
         { label: "学后测评", view: "assessment", icon: ListChecks, params: { ...c, kind: "post" }, match: (v, p) => v === "assessment" && p.kind === "post" },
         { label: "能力测评", view: "assessment", icon: Brain, params: { ...c, kind: "ability" }, match: (v, p) => v === "assessment" && p.kind === "ability" },
         { label: "自主练习", view: "assessment", icon: Layers, params: { ...c, kind: "practice" }, match: (v, p) => v === "assessment" && p.kind === "practice" },
+        { label: staff ? "批阅与成绩" : "我的成绩", view: "grades", icon: ListChecks, params: c },
         { label: "课程问答", view: "discussions", icon: MessagesSquare, params: c },
       ],
     },
@@ -499,9 +503,11 @@ export default function Workbench() {
       items: [
         { label: staff ? "教学首页" : "学习首页", view: "dashboard", icon: LayoutDashboard },
         { label: "课程中心", view: "courses", icon: GraduationCap },
+        { label: staff ? "课程审核" : "选课与申请", view: "enrollment", icon: CheckCheck },
         { label: staff ? "班级管理" : "我的班级", view: "classes", icon: Users, count: staff ? pendingClasses : 0 },
         { label: staff ? "作业管理" : "我的作业", view: "homework", icon: ClipboardList },
         { label: "测评中心", view: "assessment", icon: ClipboardCheck },
+        { label: staff ? "批阅与成绩" : "我的成绩", view: "grades", icon: ListChecks },
         { label: "资源库", view: "library", icon: Library },
         { label: staff ? "题库管理" : "练习题库", view: "questions", icon: CircleHelp },
       ],
@@ -519,16 +525,33 @@ export default function Workbench() {
       title: "交流与智能",
       items: [
         { label: "学术浏览", view: "browser", icon: Globe },
-        { label: "学习工具", view: "tools", icon: Wrench },
         { label: "课程讨论", view: "discussions", icon: MessagesSquare },
         { label: "通知公告", view: "announcements", icon: Megaphone },
       ],
     },
   ];
-  if (admin) generalGroups.push({ title: "平台管理", items: [{ label: "用户管理", view: "admin", icon: Shield }] });
+  if (admin) {
+    generalGroups[0].items[0].label = "管理首页";
+    generalGroups.splice(1, 0, {
+      title: "平台管理",
+      items: [
+        { label: "用户管理", view: "admin", icon: Shield, params: { tab: "users" }, match: (v, p) => v === "admin" && (!p.tab || p.tab === "users") },
+        { label: "全平台课程", view: "admin", icon: GraduationCap, params: { tab: "courses" }, match: (v, p) => v === "admin" && p.tab === "courses" },
+        { label: "全平台班级", view: "admin", icon: Users, params: { tab: "classes" }, match: (v, p) => v === "admin" && p.tab === "classes" },
+        { label: "操作记录", view: "admin", icon: ClipboardList, params: { tab: "audit" }, match: (v, p) => v === "admin" && p.tab === "audit" },
+      ],
+    });
+  }
 
-  const groups = scoped ? courseGroups : generalGroups;
-  const topNav = [
+  const restricted = Boolean(user?.status && user.status !== "active");
+  const groups: NavGroup[] = restricted ? [{
+    title: "账号审核",
+    items: [
+      { label: staff ? "授课申请" : "选课与申请", view: "enrollment", icon: CheckCheck },
+      ...(!staff ? [{ label: "我的班级", view: "classes", icon: Users }] : []),
+    ],
+  }] : scoped ? courseGroups : generalGroups;
+  const allTopNav = [
     { label: "智能助手", view: "agent", views: ["agent", "browser", "tools"] },
     { label: "首页", view: "dashboard", views: ["dashboard"] },
     { label: "课程中心", view: "courses", views: ["courses", "course"] },
@@ -537,6 +560,9 @@ export default function Workbench() {
     { label: staff ? "班级管理" : "我的班级", view: "classes", views: ["classes", "analytics"] },
   ];
 
+  const topNav = restricted
+    ? [{ label: staff ? "授课申请" : "选课与申请", view: "enrollment", views: ["enrollment", "dashboard"] }]
+    : allTopNav;
   const unread = Number(session.unread || 0);
   const routeKey = `${view}|${params.id || ""}|${params.file || ""}`;
   const immersive = view === "agent" || view === "browser";
@@ -558,8 +584,10 @@ export default function Workbench() {
     case "discussions": content = <Discussions />; break;
     case "announcements": content = <Announcements />; break;
     case "settings": content = <SettingsView />; break;
+    case "enrollment": content = <Enrollment />; break;
+    case "grades": content = <Grades />; break;
     case "admin":
-      content = admin ? <AdminUsers /> : <Empty title="无权访问" description="此页面仅对管理员开放。" />;
+      content = admin ? <AdminUsers key={params.tab || "users"} /> : <Empty title="无权访问" description="此页面仅对管理员开放。" />;
       break;
     case "agent":
       content = (
@@ -594,6 +622,8 @@ export default function Workbench() {
     default:
       content = <Empty title="页面不存在" description="请从导航中选择要访问的页面。" action={<button className="btn btn-primary" onClick={() => navigate("dashboard")}>返回首页</button>} />;
   }
+
+  if (restricted && !["enrollment", "settings", "classes"].includes(view)) content = <Enrollment />;
 
   const assistantContext: AgentContext | undefined = assistant.options.context || (
     reported?.file_id ? { file_id: reported.file_id, page: reported.page } : undefined
@@ -730,17 +760,17 @@ export default function Workbench() {
             ) : (
               <div className="sidebar-identity">
                 <span className="sidebar-identity-icon">{staff ? <GraduationCap size={18} /> : <BookOpen size={18} />}</span>
-                <div><strong>{staff ? "教师工作台" : "学生工作台"}</strong><small>{user.department || (staff ? "教学与课程管理" : "我的学习空间")}</small></div>
+                <div><strong>{user.role === "admin" ? "管理工作台" : staff ? "教师工作台" : "学生工作台"}</strong><small>{user.department || (staff ? "教学与课程管理" : "我的学习空间")}</small></div>
               </div>
             )}
             <nav className="sidebar-nav">
-              <div className="sidebar-group sidebar-global-agent">
+              {!restricted && <div className="sidebar-group sidebar-global-agent">
                 <a className="sidebar-agent-entry" href={hrefFor("agent")} onClick={(e) => { e.preventDefault(); navigate("agent"); }}>
                   <Sparkles size={17} />
                   <span>智能助手</span>
                   <ArrowRight size={14} className="sidebar-agent-arrow" />
                 </a>
-              </div>
+              </div>}
               {groups.map((g, gi) => (
                 <div className="sidebar-group" key={g.title || gi}>
                   {g.title && <div className="sidebar-group-title">{g.title}</div>}
@@ -770,7 +800,7 @@ export default function Workbench() {
               ))}
               {!scoped && courses.length > 0 && (
                 <div className="sidebar-group sidebar-my-courses">
-                  <div className="sidebar-group-title">{staff ? "我的授课" : "正在学习"}</div>
+                  <div className="sidebar-group-title">{user.role === "admin" ? "平台课程" : staff ? "我的授课" : "正在学习"}</div>
                   {courses.slice(0, 4).map((co) => (
                     <button key={co.id} className="sidebar-link" title={co.name} onClick={() => navigate("course", { id: co.id })}>
                       <span className="course-dot" style={{ background: co.color || "#2563eb" }} />
@@ -821,12 +851,16 @@ export default function Workbench() {
         </div>
 
         <nav className="mobile-bottom-nav" aria-label="移动端导航">
-          {[
+          {(restricted ? [
+            { view: "enrollment", label: staff ? "授课申请" : "选课与申请", icon: CheckCheck },
+            ...(!staff ? [{ view: "classes", label: "我的班级", icon: Users }] : []),
+            { view: "settings", label: "个人设置", icon: Settings },
+          ] : [
             { view: "agent", label: "智能助手", icon: Sparkles },
             { view: "dashboard", label: "首页", icon: LayoutDashboard },
             { view: "courses", label: "课程", icon: GraduationCap },
             { view: "homework", label: "作业", icon: ClipboardList },
-          ].map((n) => (
+          ]).map((n) => (
             <button key={n.view} className={cx((view === n.view || (n.view === "courses" && view === "course")) && "active")} onClick={() => navigate(n.view)}>
               <n.icon size={19} /><span>{n.label}</span>
             </button>
@@ -834,12 +868,12 @@ export default function Workbench() {
           <button onClick={() => setMobileOpen(true)}><Menu size={19} /><span>更多</span></button>
         </nav>
 
-        {view !== "agent" && !assistant.open && (
+        {!restricted && view !== "agent" && !assistant.open && (
           <button className="assistant-fab" onClick={() => setAssistant((a) => ({ open: true, key: a.key + 1, options: {} }))} aria-label="打开智能助手">
             <Sparkles size={20} /><span>智能助手</span>
           </button>
         )}
-        {view !== "agent" && assistant.open && (
+        {!restricted && view !== "agent" && assistant.open && (
           <aside className="assistant-panel" aria-label="智能助手">
             <div className="assistant-panel-head">
               <span className="assistant-panel-icon"><Sparkles size={17} /></span>

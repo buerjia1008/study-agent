@@ -1,6 +1,6 @@
 import { all, fail, get, parse, type Row } from "../core/db";
-import type { User } from "../core/access";
-import { canManageCourse, canReadCourse, canSeeTask } from "./util";
+import { isActiveUser, type User } from "../core/access";
+import { canManageCourse, canReadCourse, canSeeTask, taskStudents } from "./util";
 
 export const FILE_COLUMNS =
   "f.id,f.owner_id,f.course_id,f.title,f.file_name,f.ext,f.size,f.path,f.folder,f.chapter,f.kind,f.visibility,f.ref_id,f.created_at";
@@ -11,7 +11,7 @@ function containsId(json: unknown, id: string): boolean {
 }
 
 export function canAccessFile(u: User, f: Row): boolean {
-  if (!f) return false;
+  if (!f || !isActiveUser(u)) return false;
   if (f.kind === "personal" || f.kind === "artifact") return f.owner_id === u.id;
   if (f.kind === "course") {
     if (f.visibility === "private") return f.owner_id === u.id;
@@ -24,7 +24,8 @@ export function canAccessFile(u: User, f: Row): boolean {
     const homeworks = all("SELECT * FROM homework WHERE attachments_json LIKE ?", [like]);
     for (const h of homeworks) {
       if (containsId(h.attachments_json, f.id) && canSeeTask(u, "homework", h)) {
-        if (u.role !== "student" || h.status !== "draft") return true;
+        if (u.role !== "student") return true;
+        if (h.status !== "draft" && !(h.start_at && Date.now() < Date.parse(h.start_at))) return true;
       }
     }
     const subs = all("SELECT * FROM submissions WHERE attachments_json LIKE ?", [like]);
@@ -48,6 +49,7 @@ export function canAccessFile(u: User, f: Row): boolean {
         [h.course_id, h.id, s.user_id, u.id, u.id, h.course_id, u.id],
       );
       if (member) return true;
+      if (taskStudents(u, "homework", h).some((x) => x.id === s.user_id)) return true;
     }
     return false;
   }
@@ -68,6 +70,7 @@ export function canEditFile(u: User, f: Row): boolean {
 }
 
 export function searchableFiles(u: User, courseId?: string | null): Row[] {
+  if (!isActiveUser(u)) return [];
   let rows: Row[];
   if (u.role === "admin") {
     rows = all(
@@ -81,9 +84,10 @@ export function searchableFiles(u: User, courseId?: string | null): Row[] {
       `SELECT ${FILE_COLUMNS} FROM files f
        WHERE (f.kind='course' AND (f.visibility<>'private' OR f.owner_id=?) AND EXISTS(
           SELECT 1 FROM courses c WHERE c.id=f.course_id AND c.archived=0 AND
-          (c.owner_id=? OR EXISTS(SELECT 1 FROM class_courses cc WHERE cc.course_id=c.id AND cc.teacher_id=?))))
+          (c.owner_id=? OR EXISTS(SELECT 1 FROM class_courses cc WHERE cc.course_id=c.id AND cc.teacher_id=?)
+           OR EXISTS(SELECT 1 FROM course_members cm WHERE cm.course_id=c.id AND cm.user_id=? AND cm.role='teacher' AND cm.status='approved')))
        OR (f.kind IN ('personal','artifact') AND f.owner_id=?)`,
-      [u.id, u.id, u.id, u.id],
+      [u.id, u.id, u.id, u.id, u.id],
     );
   } else {
     rows = all(
@@ -91,9 +95,12 @@ export function searchableFiles(u: User, courseId?: string | null): Row[] {
        WHERE (f.kind='course' AND f.visibility='course' AND EXISTS(
           SELECT 1 FROM courses c JOIN class_courses cc ON cc.course_id=c.id
           JOIN class_members m ON m.class_id=cc.class_id
-          WHERE c.id=f.course_id AND c.archived=0 AND m.user_id=? AND m.status='active'))
+          WHERE c.id=f.course_id AND c.archived=0 AND m.user_id=? AND m.status='active'
+          AND NOT EXISTS(SELECT 1 FROM course_members x WHERE x.course_id=c.id AND x.user_id=m.user_id AND x.role='student' AND x.status<>'approved'))
+       OR EXISTS(SELECT 1 FROM courses c JOIN course_members cm ON cm.course_id=c.id
+          WHERE c.id=f.course_id AND c.archived=0 AND cm.user_id=? AND cm.role='student' AND cm.status='approved'))
        OR (f.kind IN ('personal','artifact') AND f.owner_id=?)`,
-      [u.id, u.id],
+      [u.id, u.id, u.id],
     );
   }
   if (courseId) rows = rows.filter((f) => f.course_id === courseId);

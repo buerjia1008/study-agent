@@ -87,11 +87,14 @@ test("teacher assigns homework, student submits, teacher returns and grades", as
   await call(teacher, "homework.grade", { submission_id: sub.id, score: 50, feedback: "补充说明", return: true });
   await call(student, "homework.submit", { id, content: "补充后的答案" });
   await call(teacher, "homework.grade", { submission_id: sub.id, score: 90, feedback: "完成" });
+  const reviewed = await call(student, "homework.get", { id });
+  assert.equal(reviewed.submission.score, null);
+  await call(teacher, "grading.release", { submission_id: sub.id });
   const result = await call(student, "homework.get", { id });
   assert.equal(result.submission.score, 90);
 });
 
-test("assessment answers stay hidden until submission and mistakes enter review", async () => {
+test("assessment answers stay hidden until release and mistakes then enter review", async () => {
   const classes = await call(student, "classes.list");
   const a = await call(teacher, "assessments.generate", {
     course_id: "dav", kind: "ability", count: 3, types: ["single"], source: "bank",
@@ -110,8 +113,21 @@ test("assessment answers stay hidden until submission and mistakes enter review"
     const wrong = Object.keys(q.options).find((k) => k !== q.answer);
     return [q.id, wrong || ""];
   }));
+  const previous = await call(student, "wrong.list", { course_id: "dav" });
   const result = await call(student, "assessments.submit", { id: a.id, attempt_id: attempt.id, answers });
-  assert.equal(result.score, 0);
+  assert.equal(result.score, null);
+  const before = await call(student, "wrong.list", { course_id: "dav" });
+  const ids = new Set(full.questions.map((q) => q.id));
+  const previousIds = new Set(previous.map((w) => w.id));
+  assert.ok(!before.some((w) => ids.has(w.question?.id) && !previousIds.has(w.id)));
+  assert.deepEqual(
+    before.map((w) => [w.id, w.wrong_count]).sort(),
+    previous.map((w) => [w.id, w.wrong_count]).sort(),
+  );
+  await call(teacher, "grading.review", { attempt_id: attempt.id });
+  await call(teacher, "grading.release", { attempt_id: attempt.id });
+  const released = await call(student, "assessments.get", { id: a.id, attempt_id: attempt.id });
+  assert.equal(released.attempt.score, 0);
   const wrong = await call(student, "wrong.list", { course_id: "dav" });
   assert.ok(wrong.length > 0);
 });

@@ -7,7 +7,7 @@ import { listAnnouncements } from "./community";
 import { learningHandlers } from "./learning";
 import { listFiles } from "./files";
 import {
-  avg, canSeeTask, courseIds, marks, round, teachingClasses, uniq, type Handlers,
+  avg, canSeeTask, courseIds, directCourseStudents, marks, round, taskStudents, teachingClasses, uniq, type Handlers,
 } from "./util";
 
 type Observation = {
@@ -35,7 +35,13 @@ function analytics(u: User, p: Row): Row {
     else {
       let classes = teachingClasses(u, cid).map((c) => c.id as string);
       if (selectedClass) classes = classes.filter((id) => id === selectedClass!.id);
-      ids = uniq(classStudents(classes).map((s) => s.id as string));
+      ids = uniq([
+        ...classStudents(classes).map((s) => s.id as string),
+        ...directCourseStudents(cid)
+          .filter((s) => !selectedClass || s.class_id === selectedClass.id)
+          .filter((s) => canSeeDirectStudent(u, cid, s))
+          .map((s) => s.id as string),
+      ]);
     }
     studentsByCourse.set(cid, new Set(ids));
     for (const id of ids) {
@@ -77,7 +83,11 @@ function analytics(u: User, p: Row): Row {
         targetClasses = targetClasses.filter((c) => allowed.has(c));
       }
       if (selectedClass) targetClasses = targetClasses.filter((c) => c === selectedClass!.id);
-      let targets = uniq(classStudents(targetClasses).map((s) => s.id as string));
+      let targets = uniq(taskStudents(u, "homework", h).map((s) => s.id as string));
+      if (selectedClass) {
+        const members = new Set(studentsByCourse.get(h.course_id) || []);
+        targets = targets.filter((id) => members.has(id));
+      }
       if (u.role === "student") targets = targets.filter((id) => id === u.id);
       const subs = new Map(all("SELECT * FROM submissions WHERE homework_id=?", [h.id]).map((s) => [s.user_id, s]));
       const scores: number[] = [];
@@ -91,20 +101,19 @@ function analytics(u: User, p: Row): Row {
           homeworkSubmitted++;
           if (st) st.homework_submitted++;
         }
-        if (s.status === "graded" && s.score != null) {
+        const included = isStaff(u)
+          ? s.status === "graded"
+          : Boolean(s.released_at) && s.status === "graded";
+        if (included && s.score != null) {
           homeworkGraded++;
           const score = round((Number(s.score) / Number(h.max_score || 100)) * 100);
           scores.push(score);
           homeworkScores.push(score);
           st?.homework_scores.push(score);
         }
-        if (["submitted", "graded"].includes(s.status)) {
+        if (included) {
           const qs = parse<Row[]>(h.questions_json, []);
-          if (qs.length) {
-            const answers = parse<Record<string, string>>(s.answers_json, {});
-            const results = gradeHomework(qs, answers);
-            addObservations(h.course_id, sid, qs, results);
-          }
+          if (qs.length) addObservations(h.course_id, sid, qs, resultsOf(readGrading("homework", h, s)));
         }
       }
       if (scores.length)
@@ -128,11 +137,11 @@ function analytics(u: User, p: Row): Row {
           targets = [...(studentsByCourse.get(a.course_id) || [])].filter((id) => id === a.created_by);
         } else {
           if (!canSeeTask(u, "assessment", a)) continue;
-          let classes = all("SELECT class_id FROM assessment_classes WHERE assessment_id=?", [a.id]).map((r) => r.class_id as string);
-          const allowed = new Set(teachingClasses(u, a.course_id).map((c) => c.id));
-          classes = classes.filter((c) => allowed.has(c));
-          if (selectedClass) classes = classes.filter((c) => c === selectedClass!.id);
-          targets = uniq(classStudents(classes).map((s) => s.id as string));
+          targets = uniq(taskStudents(u, "assessment", a).map((s) => s.id as string));
+          if (selectedClass) {
+            const members = new Set(studentsByCourse.get(a.course_id) || []);
+            targets = targets.filter((id) => members.has(id));
+          }
         }
       }
       const scores: number[] = [];
@@ -144,12 +153,15 @@ function analytics(u: User, p: Row): Row {
           assessmentTotal++;
           if (st) st.assessment_total++;
         }
-        if (!t || t.status === "in_progress") continue;
+        if (!t || t.status === "in_progress" || t.status === "returned") continue;
         if (a.kind !== "practice") {
           assessmentSubmitted++;
           if (st) st.assessment_submitted++;
         }
-        addObservations(a.course_id, sid, a.questions_json, t.results_json);
+        const self = isSelfAssessment(a);
+        if (u.role === "student" && !self && !t.released_at) continue;
+        if (!self && !t.reviewed_at && !t.released_at) continue;
+        addObservations(a.course_id, sid, a.questions_json, self ? t.results_json : resultsOf(readGrading("assessment", a, t)));
         if (t.status === "graded" && t.score != null) {
           scores.push(Number(t.score));
           assessmentScores.push(Number(t.score));
@@ -261,9 +273,19 @@ function analytics(u: User, p: Row): Row {
   return out;
 }
 
-import { gradeAll } from "./questions";
-function gradeHomework(qs: Row[], answers: Record<string, string>) {
-  return gradeAll(qs as any, answers);
+import { isSelfAssessment } from "./questions";
+import { readGrading, resultsOf } from "./grading-core";
+
+function canSeeDirectStudent(u: User, courseId: string, s: Row): boolean {
+  if (u.role === "admin") return true;
+  if (u.role !== "teacher") return false;
+  const c = get("SELECT owner_id FROM courses WHERE id=?", [courseId]);
+  if (c?.owner_id === u.id) return true;
+  if (get(
+    `SELECT 1 AS ok FROM course_members WHERE course_id=? AND user_id=? AND role='teacher' AND status='approved'
+     AND (class_id IS NULL OR class_id='')`, [courseId, u.id],
+  )) return true;
+  return Boolean(s.class_id && teachingClasses(u, courseId).some((c) => c.id === s.class_id));
 }
 
 export const analyticsHandlers: Handlers = {
@@ -289,7 +311,10 @@ export const analyticsHandlers: Handlers = {
       );
     } else {
       const visibleStudents = new Map<string, Set<string>>();
-      for (const c of cs) visibleStudents.set(c, new Set(classStudents(teachingClasses(u, c).map((x) => x.id)).map((s) => s.id)));
+      for (const c of cs) visibleStudents.set(c, new Set([
+        ...classStudents(teachingClasses(u, c).map((x) => x.id)).map((s) => s.id),
+        ...directCourseStudents(c).filter((s) => canSeeDirectStudent(u, c, s)).map((s) => s.id),
+      ]));
       activity = all(
         `SELECT a.*,c.name AS course_name,us.real_name FROM activity a
          LEFT JOIN courses c ON c.id=a.course_id LEFT JOIN users us ON us.id=a.user_id
@@ -317,7 +342,10 @@ export const analyticsHandlers: Handlers = {
         ]
       : [];
     const studentCount = isStaff(u)
-      ? uniq(cs.flatMap((c) => classStudents(teachingClasses(u, c).map((x) => x.id)).map((s) => s.id))).length
+      ? uniq(cs.flatMap((c) => [
+          ...classStudents(teachingClasses(u, c).map((x) => x.id)).map((s) => s.id),
+          ...directCourseStudents(c).filter((s) => canSeeDirectStudent(u, c, s)).map((s) => s.id),
+        ])).length
       : 0;
 
     homework.sort((a, b) => {
@@ -327,7 +355,52 @@ export const analyticsHandlers: Handlers = {
       return String(a.due_at || "9999").localeCompare(String(b.due_at || "9999"));
     });
 
+    const workflow: Row[] = [];
+    const add = (key: string, label: string, count: number, view: string, params: Record<string, string> = {}) => {
+      if (count > 0) workflow.push({ key, label, count, view, params });
+    };
+    const [{ enrollmentHandlers }, { gradebookHandlers }] = await Promise.all([
+      import("./enrollment"), import("./gradebook"),
+    ]);
+    const appeals: any = await gradebookHandlers["appeals.list"](u, { status: "pending", page_size: 1 });
+    if (isStaff(u)) {
+      const review: any = await enrollmentHandlers["enrollment.reviewList"](u, { status: "pending", page_size: 1 });
+      if (u.role === "admin") {
+        const teachers: any = await enrollmentHandlers["enrollment.reviewList"](u, { status: "pending", role: "teacher", page_size: 1 });
+        add("teacher_applications", "待审核教师授课申请", Number(teachers.total || 0), "enrollment", { tab: "review" });
+        add("student_applications", "待审核学生选课申请", Math.max(0, Number(review.total || 0) - Number(teachers.total || 0)), "enrollment", { tab: "review" });
+      } else {
+        add("student_applications", "待审核学生选课申请", Number(review.total || 0), "enrollment", { tab: "review" });
+      }
+      const classPending = all(
+        `SELECT m.class_id,m.user_id FROM class_members m JOIN classes c ON c.id=m.class_id
+         WHERE m.status='pending' AND COALESCE(c.archived,0)=0 AND (?='admin' OR c.owner_id=?)`,
+        [u.role, u.id],
+      ).length;
+      add("class_applications", "待审核入班申请", classPending, "classes");
+      add("assessment_review", "待批阅测评", assessments.reduce((n, a) => n + Number(a.stats?.pending || 0), 0), "grades", { tab: "queue", state: "pending_review" });
+      add("release", "已复核待公布成绩", [...homework, ...assessments].reduce((n, t) => n + Number(t.stats?.reviewed || 0), 0), "grades", { tab: "queue", state: "reviewed" });
+      add("appeals", "待处理成绩申诉", Number(appeals.total || 0), "grades", { tab: "appeals" });
+      if (u.role === "admin") {
+        add("pending_users", "待审核账号", Number(get("SELECT COUNT(*) n FROM users WHERE status='pending'")!.n), "admin", { tab: "users" });
+      }
+    } else {
+      const mine: any = await enrollmentHandlers["enrollment.mine"](u, { status: "pending", page_size: 1 });
+      add("my_applications", "待审核选课申请", Number(mine.total || 0), "enrollment", { tab: "mine" });
+      add("rejected_applications", "未通过的选课申请", Number(mine.counts?.rejected || 0), "enrollment", { tab: "mine" });
+      add("awaiting_grades", "已提交待公布成绩",
+        homework.filter((h) => h.submission?.status === "submitted").length +
+        assessments.filter((a) => !a.self_practice && a.attempt?.status === "submitted").length,
+        "grades", { tab: "book", state: "pending_review" });
+      add("returned", "被退回需修改",
+        homework.filter((h) => h.submission?.status === "returned").length +
+        assessments.filter((a) => a.attempt?.status === "returned").length,
+        "grades", { tab: "book", state: "returned" });
+      add("appeals", "处理中的成绩申诉", Number(appeals.total || 0), "grades", { tab: "appeals" });
+    }
+
     return {
+      workflow,
       courses,
       homework,
       assessments,

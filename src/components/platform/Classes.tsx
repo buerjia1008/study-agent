@@ -2,25 +2,32 @@
 
 import { useState } from "react";
 import {
-  ArrowRight, BookOpen, Check, ClipboardList, Copy, GraduationCap, LogOut,
+  Archive, ArrowRight, ArrowRightLeft, BookOpen, Check, ClipboardList, Copy, GraduationCap, LogOut,
   Pencil, Plus, RefreshCw, Trash2, UserPlus, Users, UserMinus, X, ChartNoAxesCombined,
 } from "lucide-react";
 import { formatDate, kindLabels } from "../shared/api";
 import {
   arr, Avatar, Badge, Button, CheckList, cx, Empty, Field, fmt, Modal, num,
   PageHeader, Progress, SearchInput, Section, State, Stat, Status, Tabs, textOf,
-  toast, copyText, toastError, useActions, useData, relativeTime,
+  toast, copyText, toastError,   useActions, useData, relativeTime, useDebounced,
 } from "../shared/ui";
 import { useApp } from "./context";
+import { EnrollmentBadge, ReasonModal } from "./management-ui";
 import { activityText } from "./Dashboard";
 
-function ClassEditor({ item, onClose }: { item?: any; onClose: () => void }) {
-  const { courses, navigate, refreshSession } = useApp();
+export function ClassEditor({ item, onClose }: { item?: any; onClose: () => void }) {
+  const { courses, navigate, refreshSession, admin, user } = useApp();
+  const options = useData(admin ? "admin.options" : null);
+  const existingTerm = String(item?.term || "");
+  const yearMatch = existingTerm.match(/^(\d{4}(?:[-—–]\d{4})?)\s*学年\s*(.*)$/);
   const [form, setForm] = useState({
     name: item?.name || "",
     grade: item?.grade || "",
     major: item?.major || "",
-    term: item?.term || "",
+    academic_year: yearMatch ? yearMatch[1] : "",
+    term: yearMatch ? yearMatch[2] : existingTerm,
+    capacity: Number(item?.capacity || 0),
+    owner_id: item?.owner_id || user.id,
     description: item?.description || "",
     require_approval: !!item?.require_approval,
     course_ids: arr(item?.courses).map((c) => c.id) as string[],
@@ -31,7 +38,9 @@ function ClassEditor({ item, onClose }: { item?: any; onClose: () => void }) {
     <Modal title={item ? "编辑班级" : "创建班级"} onClose={onClose}>
       <form className="form-stack" onSubmit={async (e) => {
         e.preventDefault();
-        const r = await run(item ? "classes.update" : "classes.create", item ? { class_id: item.id, ...form } : form, item ? "班级已更新" : "班级已创建");
+        const { owner_id, ...rest } = form;
+        const payload = { ...rest, capacity: Number(form.capacity || 0), ...(admin ? { owner_id } : {}) };
+        const r = await run(item ? "classes.update" : "classes.create", item ? { class_id: item.id, ...payload } : payload, item ? "班级已更新" : "班级已创建");
         if (r) {
           await refreshSession();
           onClose();
@@ -42,10 +51,15 @@ function ClassEditor({ item, onClose }: { item?: any; onClose: () => void }) {
         }
       }}>
         <Field label="班级名称" required><input className="input" required value={form.name} onChange={(e) => set("name", e.target.value)} placeholder="例如：计算机科学 2026 级 1 班" /></Field>
-        <div className="form-grid form-grid-3">
+        <div className="form-grid">
           <Field label="年级"><input className="input" value={form.grade} onChange={(e) => set("grade", e.target.value)} placeholder="2026 级" /></Field>
           <Field label="专业"><input className="input" value={form.major} onChange={(e) => set("major", e.target.value)} /></Field>
-          <Field label="学期"><input className="input" value={form.term} onChange={(e) => set("term", e.target.value)} placeholder="秋季学期" /></Field>
+          <Field label="学年"><input className="input" value={form.academic_year} onChange={(e) => set("academic_year", e.target.value)} placeholder="2026-2027" /></Field>
+          <Field label="学期"><input className="input" value={form.term} onChange={(e) => set("term", e.target.value)} placeholder="第一学期" /></Field>
+          <Field label="班级容量" hint="填写 0 表示不限制人数。"><input className="input" type="number" min={0} max={10000} step={1} value={form.capacity} onChange={(e) => set("capacity", e.target.value)} /></Field>
+          {admin && <Field label="班级负责人"><select className="select" value={form.owner_id} onChange={(e) => set("owner_id", e.target.value)}>
+            {arr(options.data?.staff).map((t) => <option key={t.id} value={t.id}>{t.real_name}（{t.username}）</option>)}
+          </select></Field>}
         </div>
         <Field label="班级简介"><textarea className="textarea" rows={3} value={form.description} onChange={(e) => set("description", e.target.value)} /></Field>
         <div className="field">
@@ -90,7 +104,11 @@ function JoinClass({ onClose }: { onClose: () => void }) {
 }
 
 function AddStudents({ classId, onClose }: { classId: string; onClose: () => void }) {
-  const [mode, setMode] = useState("single");
+  const [mode, setMode] = useState("search");
+  const [search, setSearch] = useState("");
+  const debounced = useDebounced(search.trim());
+  const [picked, setPicked] = useState<string[]>([]);
+  const found = useData(mode === "search" && debounced ? "enrollment.findStudents" : null, { class_id: classId, query: debounced });
   const [single, setSingle] = useState({ username: "", real_name: "", student_no: "" });
   const [bulk, setBulk] = useState("");
   const [result, setResult] = useState<any>(null);
@@ -103,6 +121,12 @@ function AddStudents({ classId, onClose }: { classId: string; onClose: () => voi
 
   async function submit(e: React.FormEvent) {
     e.preventDefault();
+    if (mode === "search") {
+      if (!picked.length) return toast("请选择学生", "error");
+      const r = await run("classes.addStudents", { class_id: classId, students: picked.map((user_id) => ({ user_id })), create_missing: false }, "学生已添加");
+      if (r) { setResult(r); setPicked([]); }
+      return;
+    }
     const students = mode === "single"
       ? [{ username: single.username.trim(), ...(single.real_name.trim() ? { real_name: single.real_name.trim() } : {}), ...(single.student_no.trim() ? { student_no: single.student_no.trim() } : {}) }]
       : parsed;
@@ -131,8 +155,23 @@ function AddStudents({ classId, onClose }: { classId: string; onClose: () => voi
         </div>
       ) : (
         <form className="form-stack" onSubmit={submit}>
-          <Tabs value={mode} onChange={setMode} items={[{ value: "single", label: "添加单个学生" }, { value: "bulk", label: "批量添加" }]} />
-          {mode === "single" ? <>
+          <Tabs value={mode} onChange={setMode} items={[{ value: "search", label: "搜索已有学生" }, { value: "single", label: "添加单个学生" }, { value: "bulk", label: "批量添加" }]} />
+          {mode === "search" ? <>
+            <SearchInput value={search} onChange={setSearch} placeholder="搜索姓名、用户名、学号或行政班级" />
+            <State q={found}>
+              {arr(found.data?.items).length ? <div className="list bordered-table" style={{ maxHeight: 320, overflow: "auto" }}>
+                {arr(found.data.items).map((s) => (
+                  <label className="list-row static" key={s.id}>
+                    <input type="checkbox" disabled={s.joined} checked={s.joined || picked.includes(s.id)}
+                      onChange={(e) => setPicked((v) => e.target.checked ? [...v, s.id] : v.filter((x) => x !== s.id))} />
+                    <span className="grow"><strong>{s.real_name}</strong><small>{[s.student_no, s.username, s.department].filter(Boolean).join(" · ")}</small></span>
+                    {s.joined && <Badge>已在班级</Badge>}
+                  </label>
+                ))}
+              </div> : <Empty compact title="没有找到学生" />}
+            </State>
+            <div className="muted small">已选择 {picked.length} 名学生</div>
+          </> : mode === "single" ? <>
             <Field label="用户名" required><input className="input" required value={single.username} onChange={(e) => setSingle({ ...single, username: e.target.value })} placeholder="学生登录用户名" /></Field>
             <div className="form-grid">
               <Field label="姓名"><input className="input" value={single.real_name} onChange={(e) => setSingle({ ...single, real_name: e.target.value })} /></Field>
@@ -268,6 +307,9 @@ function ClassDetail({ id }: { id: string }) {
   const [editing, setEditing] = useState(false);
   const [adding, setAdding] = useState(false);
   const [student, setStudent] = useState<any>(null);
+  const [selected, setSelected] = useState<string[]>([]);
+  const [transfer, setTransfer] = useState<string[] | null>(null);
+  const [rejecting, setRejecting] = useState<string[] | null>(null);
   const { busy, run, confirm } = useActions();
 
   if (!q.data) return <State q={q}>{null}</State>;
@@ -276,7 +318,8 @@ function ClassDetail({ id }: { id: string }) {
   const students = arr(d.students);
   const pending = [...students.filter((s) => s.status === "pending"), ...arr(d.pending).filter((p) => !students.some((s) => s.id === p.id))];
   const active = students.filter((s) => s.status !== "pending" && s.status !== "rejected");
-  const canManage = staff && (user.role === "admin" || cl.owner_id === user.id);
+  const owns = staff && (user.role === "admin" || cl.owner_id === user.id);
+  const canManage = owns && !cl.archived;
   const filtered = active.filter((s) => `${s.real_name} ${s.username} ${s.student_no || ""}`.toLowerCase().includes(query.toLowerCase()));
   const courses = arr(d.courses).length ? arr(d.courses) : arr(cl.courses);
   const homework = arr(d.homework);
@@ -309,6 +352,13 @@ function ClassDetail({ id }: { id: string }) {
         description={[cl.grade && (/^\d+$/.test(cl.grade) ? `${cl.grade} 级` : cl.grade), cl.major, cl.term, cl.owner_name && `负责人 ${cl.owner_name}`].filter(Boolean).join(" · ")}
         actions={<>
           {staff && <button className="btn" onClick={() => navigate("analytics", { class: id })}><ChartNoAxesCombined size={16} />班级学情</button>}
+          {owns && <button className="btn" disabled={busy} onClick={async () => {
+            if (cl.archived) {
+              if (await run("classes.restore", { class_id: id }, "班级已恢复")) await refreshSession();
+            } else if (await confirm({ title: "归档班级", message: `归档「${cl.name}」后，班级将停止接收新成员，学生仍保留已有课程的学习权限。`, confirmText: "归档", danger: false })) {
+              if (await run("classes.archive", { class_id: id }, "班级已归档")) await refreshSession();
+            }
+          }}><Archive size={15} />{cl.archived ? "恢复班级" : "归档班级"}</button>}
           {canManage && <>
             <button className="btn" onClick={() => setEditing(true)}><Pencil size={15} />编辑班级</button>
             <button className="btn btn-primary" onClick={() => setAdding(true)}><UserPlus size={16} />添加学生</button>
@@ -329,7 +379,8 @@ function ClassDetail({ id }: { id: string }) {
           <h3>班级简介</h3>
           <p>{cl.description || "暂无班级简介。"}</p>
           <div className="row wrap class-facts">
-            <span><Users size={15} />{num(cl.student_count, active.length)} 名学生</span>
+            <span><Users size={15} />{num(cl.student_count, active.length)}{Number(cl.capacity) ? ` / ${cl.capacity}` : ""} 名学生</span>
+            {!!cl.archived && <Badge>已归档</Badge>}
             <span><BookOpen size={15} />{courses.length} 门课程</span>
             {staff && <span><GraduationCap size={15} />平均成绩 {avg == null ? "—" : fmt(avg)}</span>}
             {staff && <Badge tone={cl.require_approval ? "amber" : "green"}>{cl.require_approval ? "加入需审核" : "可直接加入"}</Badge>}
@@ -359,13 +410,27 @@ function ClassDetail({ id }: { id: string }) {
               <SearchInput value={query} onChange={setQuery} placeholder="搜索姓名、用户名或学号" />
               <span className="muted small">共 {filtered.length} 名学生</span>
             </div>
+            {canManage && selected.length > 0 && <div className="mgmt-batch">
+              <span>已选 {selected.length} 名学生</span><span className="grow" />
+              <button className="btn btn-sm" onClick={() => setTransfer(selected)}><ArrowRightLeft size={14} />批量转班</button>
+              <button className="btn btn-sm" disabled={busy} onClick={async () => {
+                if (await confirm({ title: "批量移出班级", message: `确定将选中的 ${selected.length} 名学生移出「${cl.name}」吗？`, confirmText: "移出" })) {
+                  if (await run("classes.removeStudent", { class_id: id, user_ids: selected }, "学生已移出班级")) setSelected([]);
+                }
+              }}><UserMinus size={14} />批量移出</button>
+            </div>}
             {filtered.length ? (
               <div className="table-wrap">
                 <table className="table">
-                  <thead><tr><th>学生</th><th>学号</th><th>作业完成情况</th><th>平均成绩</th><th className="align-right">操作</th></tr></thead>
+                  <thead><tr>
+                    {canManage && <th style={{ width: 36 }}><input type="checkbox" aria-label="全选学生" checked={filtered.length > 0 && filtered.every((s) => selected.includes(s.id))}
+                      onChange={(e) => setSelected(e.target.checked ? filtered.map((s) => s.id) : [])} /></th>}
+                    <th>学生</th><th>学号</th><th>作业完成情况</th><th>平均成绩</th><th className="align-right">操作</th></tr></thead>
                   <tbody>
                     {filtered.map((s) => (
                       <tr key={s.id || s.user_id} className="clickable" onClick={() => setStudent({ ...s, id: s.id || s.user_id })}>
+                        {canManage && <td onClick={(e) => e.stopPropagation()}><input type="checkbox" aria-label={`选择${s.real_name}`} checked={selected.includes(s.id)}
+                          onChange={(e) => setSelected((v) => e.target.checked ? [...v, s.id] : v.filter((x) => x !== s.id))} /></td>}
                         <td><div className="row"><Avatar name={s.real_name} size={32} /><div><strong>{s.real_name}</strong><div className="muted small">{s.username}</div></div></div></td>
                         <td>{s.student_no || "—"}</td>
                         <td><div className="table-progress"><Progress value={num(s.homework_total) ? num(s.homework_submitted) / num(s.homework_total) * 100 : 0} /><span>{num(s.homework_submitted)}/{num(s.homework_total)}</span></div></td>
@@ -373,6 +438,7 @@ function ClassDetail({ id }: { id: string }) {
                         <td onClick={(e) => e.stopPropagation()}>
                           <div className="row end gap-xs">
                             <button className="btn btn-sm btn-ghost" onClick={() => setStudent({ ...s, id: s.id || s.user_id })}>查看学情</button>
+                            {canManage && <button className="icon-btn" title="转班" aria-label="转班" onClick={() => setTransfer([s.id])}><ArrowRightLeft size={16} /></button>}
                             {canManage && <button className="icon-btn" title="移出班级" aria-label="移出班级" onClick={async () => {
                               if (await confirm({ title: "移出班级", message: `确定将 ${s.real_name} 移出「${cl.name}」吗？`, confirmText: "移出" }))
                                 await run("classes.removeStudent", { class_id: id, user_id: s.id || s.user_id }, "学生已移出班级");
@@ -407,13 +473,18 @@ function ClassDetail({ id }: { id: string }) {
 
       {tab === "pending" && (
         <div className="card">
+          {canManage && pending.length > 1 && <div className="card-toolbar">
+            <span className="grow muted small">共 {pending.length} 条待审核申请</span>
+            <button className="btn btn-sm" onClick={() => setRejecting(pending.map((s) => s.id))}>全部拒绝</button>
+            <Button className="btn-sm btn-primary" disabled={busy} onClick={() => void run("classes.approve", { class_id: id, user_ids: pending.map((s) => s.id), approve: true }, "已批准全部申请")}>全部批准</Button>
+          </div>}
           {pending.length ? <div className="list padded-list">
             {pending.map((s) => (
               <div className="list-row static" key={s.id || s.user_id}>
                 <Avatar name={s.real_name} size={36} />
                 <div className="grow"><strong>{s.real_name}</strong><small>{[s.username, s.student_no, s.joined_at && `申请于 ${formatDate(s.joined_at)}`].filter(Boolean).join(" · ")}</small></div>
                 {canManage && <div className="row">
-                  <Button className="btn-sm" disabled={busy} onClick={() => void run("classes.approve", { class_id: id, user_id: s.id || s.user_id, approve: false }, "已拒绝申请")}><X size={14} />拒绝</Button>
+                  <Button className="btn-sm" disabled={busy} onClick={() => setRejecting([s.id || s.user_id])}><X size={14} />拒绝</Button>
                   <Button className="btn-sm btn-primary" disabled={busy} onClick={() => void run("classes.approve", { class_id: id, user_id: s.id || s.user_id, approve: true }, "已批准加入")}><Check size={14} />批准</Button>
                 </div>}
               </div>
@@ -447,7 +518,7 @@ function ClassDetail({ id }: { id: string }) {
         </div>
       )}
 
-      {canManage && (
+      {owns && (
         <div className="danger-zone">
           <button className="text-btn danger-text" onClick={async () => {
             if (await confirm({ title: "删除班级", message: `确定删除「${cl.name}」吗？班级成员将失去通过该班级获得的课程访问权限。`, confirmText: "删除班级" })) {
@@ -463,7 +534,38 @@ function ClassDetail({ id }: { id: string }) {
       {editing && <ClassEditor item={{ ...cl, courses }} onClose={() => setEditing(false)} />}
       {adding && <AddStudents classId={id} onClose={() => setAdding(false)} />}
       {student && <StudentDetail classId={id} student={student} onClose={() => setStudent(null)} />}
+      {rejecting && <ReasonModal title="拒绝入班申请" description={`共 ${rejecting.length} 条申请，拒绝原因将通知学生。`}
+        action="classes.approve" params={{ class_id: id, user_ids: rejecting, approve: false }}
+        label="拒绝原因" confirmText="拒绝申请" onClose={() => setRejecting(null)} />}
+      {transfer && <TransferStudents classId={id} userIds={transfer} onClose={() => setTransfer(null)} onDone={() => setSelected([])} />}
     </div>
+  );
+}
+
+function TransferStudents({ classId, userIds, onClose, onDone }: { classId: string; userIds: string[]; onClose: () => void; onDone: () => void }) {
+  const { classes, user, refreshSession } = useApp();
+  const [target, setTarget] = useState("");
+  const { busy, run } = useActions();
+  const options = classes.filter((c) => c.id !== classId && !c.archived && (user.role === "admin" || c.owner_id === user.id));
+  return (
+    <Modal title="学生转班" description={`将 ${userIds.length} 名学生转入其他班级。共同开设的课程会保留。`} onClose={onClose} size="sm">
+      <div className="form-stack">
+        <Field label="目标班级" required>
+          <select className="select" value={target} onChange={(e) => setTarget(e.target.value)}>
+            <option value="">请选择班级</option>
+            {options.map((c) => <option key={c.id} value={c.id}>{c.name}（{num(c.student_count)}{Number(c.capacity) ? `/${c.capacity}` : ""} 人）</option>)}
+          </select>
+        </Field>
+        {!options.length && <div className="inline-note">暂无可转入的其他班级。</div>}
+        <div className="form-footer"><button className="btn" onClick={onClose}>取消</button>
+          <Button className="btn-primary" loading={busy} disabled={!target} onClick={async () => {
+            if (await run("enrollment.transfer", { class_id: classId, target_class_id: target, user_ids: userIds }, "转班已完成")) {
+              onDone(); await refreshSession(); onClose();
+            }
+          }}>确认转班</Button>
+        </div>
+      </div>
+    </Modal>
   );
 }
 
@@ -484,11 +586,15 @@ function CourseLinks({ courses }: { courses: any[] }) {
 }
 
 export default function Classes() {
-  const { params, staff, navigate } = useApp();
+  const { params, staff, navigate, refreshSession } = useApp();
   const q = useData(params.id ? null : "classes.list");
   const [create, setCreate] = useState(false);
   const [join, setJoin] = useState(false);
+  const [archived, setArchived] = useState(false);
   const [query, setQuery] = useState("");
+  const archivedData = useData(!params.id && staff && archived ? "enrollment.archived" : null);
+  const mine = useData(!params.id && !staff ? "enrollment.mine" : null, { page_size: 1 });
+  const { busy, run, confirm } = useActions();
 
   if (params.id) return <ClassDetail id={params.id} />;
   const list = arr(q.data).filter((c) => `${c.name} ${c.major || ""} ${c.grade || ""}`.toLowerCase().includes(query.toLowerCase()));
@@ -499,9 +605,28 @@ export default function Classes() {
         title={staff ? "班级管理" : "我的班级"}
         description={staff ? "管理班级成员，了解每位学生的学习情况。" : "查看所在班级，或使用邀请码加入新的班级。"}
         actions={staff
-          ? <button className="btn btn-primary" onClick={() => setCreate(true)}><Plus size={16} />创建班级</button>
+          ? <>
+            <button className="btn" onClick={() => setArchived(true)}><Archive size={16} />已归档班级</button>
+            <button className="btn btn-primary" onClick={() => setCreate(true)}><Plus size={16} />创建班级</button>
+          </>
           : <button className="btn btn-primary" onClick={() => setJoin(true)}><UserPlus size={16} />加入班级</button>}
       />
+      {!staff && arr(mine.data?.classes).some((c) => c.status === "pending" || c.status === "rejected") && (
+        <Section title="入班申请">
+          <div className="card list">
+            {arr(mine.data?.classes).filter((c) => c.status === "pending" || c.status === "rejected").map((c) => (
+              <div className="list-row static" key={c.id}>
+                <span className="grow"><strong>{c.name}</strong><small>{c.status === "rejected" ? `拒绝原因：${c.reject_reason || "未说明"}` : `等待 ${c.owner_name || "教师"} 审核`}</small></span>
+                <EnrollmentBadge status={c.status} />
+                <button className="btn btn-sm" disabled={busy} onClick={async () => {
+                  if (c.status === "pending" && !await confirm({ title: "取消入班申请", message: `确定取消加入「${c.name}」的申请吗？`, confirmText: "取消申请" })) return;
+                  if (await run("classes.leave", { class_id: c.id }, "已处理")) await refreshSession();
+                }}>{c.status === "pending" ? "取消申请" : "移除记录"}</button>
+              </div>
+            ))}
+          </div>
+        </Section>
+      )}
       <div className="toolbar">
         <SearchInput value={query} onChange={setQuery} placeholder="搜索班级名称或专业" />
         <span className="muted small">共 {list.length} 个班级</span>
@@ -525,7 +650,7 @@ export default function Classes() {
                   </div>
                 </button>
                 <div className="class-card-footer">
-                  <span><Users size={14} />{num(c.student_count)} 名学生</span>
+                  <span><Users size={14} />{num(c.student_count)}{Number(c.capacity) ? ` / ${c.capacity}` : ""} 名学生</span>
                   {staff && c.invite_code ? (
                     <button className="text-btn" onClick={async () => {
                       try { await copyText(c.invite_code); toast("邀请码已复制"); } catch (e) { toastError(e); }
@@ -541,6 +666,22 @@ export default function Classes() {
       </State>
       {create && <ClassEditor onClose={() => setCreate(false)} />}
       {join && <JoinClass onClose={() => setJoin(false)} />}
+      {archived && <Modal title="已归档班级" onClose={() => setArchived(false)}>
+        <State q={archivedData}>
+          {arr(archivedData.data?.classes).length ? <div className="list">
+            {arr(archivedData.data.classes).map((c) => (
+              <div className="list-row static" key={c.id}>
+                <span className="list-icon tone-blue"><Archive size={17} /></span>
+                <span className="grow"><strong>{c.name}</strong><small>{[c.term, c.owner_name, `${num(c.student_count)} 名学生`].filter(Boolean).join(" · ")}</small></span>
+                <button className="btn btn-sm" onClick={() => navigate("classes", { id: c.id })}>查看</button>
+                {c.can_manage && <Button className="btn-sm" disabled={busy} onClick={async () => {
+                  if (await run("classes.restore", { class_id: c.id }, "班级已恢复")) await refreshSession();
+                }}>恢复班级</Button>}
+              </div>
+            ))}
+          </div> : <Empty title="没有已归档的班级" />}
+        </State>
+      </Modal>}
     </div>
   );
 }

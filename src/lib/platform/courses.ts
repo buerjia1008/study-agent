@@ -8,12 +8,17 @@ import {
 import { listFiles, readUnits, removeFile } from "./files";
 import { installPack, loadPacks, type Pack } from "./sources";
 import { scheduleEmbedding } from "./rag";
+import { isValidKnowledge, normalizeKnowledge, standardChapter } from "./knowledge";
 import { questionFromRow } from "./questions";
 import {
-  avg, bool, canSeeTask, classView, ids, int, marks, must, num, ok, round,
+  avg, bool, canSeeTask, classView, directCourseStudents, ids, int, marks, must, num, ok, round,
   taskClassIds, teachingClasses, text, uniq, userName, type Handlers,
 } from "./util";
 import { listAnnouncements } from "./community";
+import {
+  addToClass, audit, classCount, courseInfo, hasSeat, history,
+  linkClassCourse, removeFromClass, setCourseMember, unlinkClassCourse,
+} from "./membership";
 
 export function courseCard(u: User, c: Row): Row {
   const files = all(
@@ -29,7 +34,20 @@ export function courseCard(u: User, c: Row): Row {
           [c.id, u.id],
         )
       : teachingClasses(u, c.id).map((x) => ({ id: x.id, name: x.name }));
-  const students = uniq(classStudents(classes.map((x) => x.id)).map((s) => s.id));
+  const excluded = new Set(
+    all("SELECT user_id FROM course_members WHERE course_id=? AND role='student' AND status<>'approved'", [c.id]).map((r) => r.user_id),
+  );
+  const students = uniq(classStudents(classes.map((x) => x.id)).map((s) => s.id)).filter((id) => !excluded.has(id));
+  if (u.role === "admin" || (u.role === "teacher" && (c.owner_id === u.id ||
+      get("SELECT 1 FROM course_members WHERE course_id=? AND user_id=? AND role='teacher' AND status='approved'", [c.id, u.id])))) {
+    for (const s of all(
+      `SELECT cm.user_id,cm.class_id FROM course_members cm JOIN users us ON us.id=cm.user_id
+       WHERE cm.course_id=? AND cm.role='student' AND cm.status='approved' AND us.role='student' AND us.status<>'disabled'`,
+      [c.id],
+    )) {
+      if (!students.includes(s.user_id) && (!s.class_id || classes.some((cl) => cl.id === s.class_id))) students.push(s.user_id);
+    }
+  }
   let progress = 0;
   if (files.length) {
     const fids = files.map((f) => f.id);
@@ -47,12 +65,13 @@ export function courseCard(u: User, c: Row): Row {
       progress = Math.round((n / (files.length * students.length)) * 100);
     }
   }
-  const extra = parse<Row>(get("SELECT value FROM platform_meta WHERE key=?", [`course_info:${c.id}`])?.value, {});
-  const terms = uniq(classes.map((cl) => get("SELECT term FROM classes WHERE id=?", [cl.id])?.term).filter(Boolean));
+  const extra = courseInfo(c);
+  const terms = uniq([c.term, ...classes.map((cl) => get("SELECT term FROM classes WHERE id=?", [cl.id])?.term)].filter(Boolean));
   return {
     ...c,
     hours: extra.hours ?? null,
     enrollment: extra.enrollment || "",
+    course_type: extra.enrollment || "",
     schedule: extra.schedule || "",
     terms,
     knowledge_count: get("SELECT COUNT(*) n FROM knowledge_points WHERE course_id=?", [c.id])!.n,
@@ -76,24 +95,28 @@ function requireOwner(u: User, courseId: string): Row {
 }
 
 function assignClasses(u: User, courseId: string, value: unknown, replace = true) {
-  requireOwner(u, courseId);
+  const course = requireOwner(u, courseId);
   const wanted = ids(value, "班级列表");
-  for (const id of wanted) {
-    const c = classAccess(u, id);
-    if (u.role !== "admin" && c.owner_id !== u.id) {
-      const existing = get("SELECT 1 FROM class_courses WHERE class_id=? AND course_id=? AND teacher_id=?", [id, courseId, u.id]);
-      if (!existing) fail("无权将课程分配给该班级", 403);
-    }
-  }
   const previous = all("SELECT class_id FROM class_courses WHERE course_id=?", [courseId]).map((r) => r.class_id as string);
+  for (const id of wanted) {
+    if (previous.includes(id)) continue;
+    const c = classAccess(u, id);
+    if (c.archived) fail(`班级「${c.name}」已归档`);
+    if (u.role !== "admin" && c.owner_id !== u.id) fail("无权将课程分配给该班级", 403);
+  }
   if (replace) {
     for (const old of previous) {
-      if (!wanted.includes(old)) run("DELETE FROM class_courses WHERE class_id=? AND course_id=?", [old, courseId]);
+      if (!wanted.includes(old)) {
+        const cl = get("SELECT archived FROM classes WHERE id=?", [old]);
+        // Archived classes are hidden from editors; preserve their links.
+        if (cl?.archived) continue;
+        unlinkClassCourse(old, courseId, u.id);
+      }
     }
   }
   for (const id of wanted) {
     if (!previous.includes(id)) {
-      run("INSERT INTO class_courses(class_id,course_id,teacher_id) VALUES (?,?,?)", [id, courseId, u.id === "u_admin" ? get("SELECT owner_id FROM courses WHERE id=?", [courseId])!.owner_id : u.id]);
+      linkClassCourse(id, courseId, u.role === "admin" ? course.owner_id : u.id, u.id);
       const c = get("SELECT name FROM courses WHERE id=?", [courseId])!;
       notify(classStudents([id]).map((s) => s.id), "新增课程", `你所在的班级已开设《${c.name}》`, `/?view=course&id=${courseId}`);
     }
@@ -108,10 +131,21 @@ function courseFields(p: Row, creating = false): Row {
     ["code", "课程代码", 80],
     ["textbook", "教材", 2000],
     ["department", "院系", 200],
+    ["term", "开课学期", 120],
+    ["schedule", "上课时间", 200],
+    ["objectives", "课程目标", 5000],
   ] as const) {
     if (p[key] !== undefined) out[key] = text(p[key], label, max, true);
   }
   if (p.credits !== undefined) out.credits = num(p.credits, 2, 0, 30, "学分");
+  if (p.hours !== undefined) out.hours = p.hours === null || p.hours === "" ? 0 : int(p.hours, 0, 0, 2000, "学时");
+  const type = p.course_type !== undefined ? p.course_type : p.enrollment;
+  if (type !== undefined) {
+    const e = String(type || "");
+    if (!["", "required", "elective"].includes(e)) fail("课程性质不正确");
+    out.course_type = e;
+  }
+  if (p.enrollment_open !== undefined) out.enrollment_open = bool(p.enrollment_open) ? 1 : 0;
   if (p.color !== undefined) {
     if (!/^#[0-9a-fA-F]{6}$/.test(String(p.color))) fail("课程颜色格式不正确");
     out.color = p.color;
@@ -120,18 +154,79 @@ function courseFields(p: Row, creating = false): Row {
 }
 
 function saveCourseInfo(courseId: string, p: Row) {
-  const keys = ["hours", "enrollment", "schedule"];
+  const keys = ["hours", "enrollment", "course_type", "schedule"];
   if (!keys.some((k) => p[k] !== undefined)) return;
   const key = `course_info:${courseId}`;
   const extra = parse<Row>(get("SELECT value FROM platform_meta WHERE key=?", [key])?.value, {});
   if (p.hours !== undefined) extra.hours = p.hours === null || p.hours === "" ? null : num(p.hours, 0, 0, 2000, "学时");
-  if (p.enrollment !== undefined) {
-    const e = String(p.enrollment || "");
+  const type = p.course_type !== undefined ? p.course_type : p.enrollment;
+  if (type !== undefined) {
+    const e = String(type || "");
     if (!["", "required", "elective"].includes(e)) fail("课程性质不正确");
     extra.enrollment = e;
   }
   if (p.schedule !== undefined) extra.schedule = text(p.schedule, "上课时间", 200, true);
   run("INSERT OR REPLACE INTO platform_meta(key,value) VALUES (?,?)", [key, JSON.stringify(extra)]);
+}
+
+export function assignableStaff(id: unknown): Row {
+  const user = must("users", id, "负责人");
+  if (!["teacher", "admin"].includes(user.role) || user.status !== "active")
+    return fail("请选择已通过审核且处于启用状态的教师或管理员");
+  return user;
+}
+
+export function setCourseStaff(u: User, courseId: string, p: Row) {
+  if (p.owner_id === undefined && p.teacher_ids === undefined) return;
+  if (u.role !== "admin") {
+    const c = must("courses", courseId, "课程");
+    // Teachers may submit the unchanged owner when saving other fields.
+    if ((p.owner_id !== undefined && p.owner_id !== c.owner_id) || p.teacher_ids !== undefined)
+      fail("只有管理员可以分配课程负责人和授课教师", 403);
+    return;
+  }
+  const c = must("courses", courseId, "课程");
+  let owner = c.owner_id;
+  if (p.owner_id !== undefined && p.owner_id !== c.owner_id) {
+    owner = assignableStaff(p.owner_id).id;
+    update("courses", courseId, { owner_id: owner });
+    run("UPDATE class_courses SET teacher_id=? WHERE course_id=? AND teacher_id=?", [owner, courseId, c.owner_id]);
+    const old = get("SELECT role FROM users WHERE id=?", [c.owner_id]);
+    if (old?.role === "teacher") {
+      const m = get("SELECT * FROM course_members WHERE course_id=? AND user_id=? AND role='teacher'", [courseId, c.owner_id]);
+      if (!m || m.status !== "approved")
+        setCourseMember(courseId, c.owner_id, "teacher", "withdrawn", { class_id: null, reviewed_by: u.id });
+    }
+    notify([owner], "课程负责人变更", `你已被指定为《${c.name}》的课程负责人`, `/?view=course&id=${courseId}`);
+  }
+  if (p.teacher_ids !== undefined) {
+    const wanted = ids(p.teacher_ids, "授课教师").filter((id) => id !== owner);
+    for (const id of wanted) {
+      const t = assignableStaff(id);
+      if (t.role !== "teacher") fail("协同授课人员必须是教师");
+    }
+    const current = all(
+      `SELECT user_id AS id FROM course_members WHERE course_id=? AND role='teacher' AND status='approved'
+       UNION SELECT teacher_id AS id FROM class_courses WHERE course_id=?`,
+      [courseId, courseId],
+    ).map((r) => r.id as string);
+    for (const id of current) {
+      if (id === owner || wanted.includes(id)) continue;
+      run("UPDATE class_courses SET teacher_id=? WHERE course_id=? AND teacher_id=?", [owner, courseId, id]);
+      setCourseMember(courseId, id, "teacher", "withdrawn", { class_id: null, reviewed_by: u.id });
+      history(u, id, courseId, "withdrawn", "管理员移除了授课权限");
+      notify([id], "授课权限已移除", `你已不再担任《${c.name}》的授课教师`, "/?view=enrollment");
+    }
+    for (const id of wanted) {
+      const m = get("SELECT status FROM course_members WHERE course_id=? AND user_id=? AND role='teacher'", [courseId, id]);
+      if (m?.status !== "approved") {
+        setCourseMember(courseId, id, "teacher", "approved", { class_id: null, reviewed_by: u.id });
+        history(u, id, courseId, "approved", "管理员分配授课");
+        notify([id], "新增授课课程", `管理员已分配你教授《${c.name}》`, `/?view=course&id=${courseId}`);
+      }
+    }
+  }
+  audit(u, "courses.setTeachers", "course", courseId, { name: c.name, owner_id: owner, teacher_ids: p.teacher_ids });
 }
 
 function packImportRecord(u: User, packId: string): Row | undefined {
@@ -181,10 +276,17 @@ export const courseHandlers: Handlers = {
     tx(() => {
       requireStaff(u);
       const id = uid("course");
-      insert("courses", { id, ...courseFields(p, true), owner_id: u.id, created_at: now() });
+      let owner = u.id;
+      if (p.owner_id && p.owner_id !== u.id) {
+        if (u.role !== "admin") fail("只有管理员可以指定课程负责人", 403);
+        owner = assignableStaff(p.owner_id).id;
+      }
+      insert("courses", { id, ...courseFields(p, true), owner_id: owner, created_at: now() });
       saveCourseInfo(id, p);
       if (p.class_ids) assignClasses(u, id, p.class_ids);
+      if (p.teacher_ids !== undefined) setCourseStaff(u, id, { teacher_ids: p.teacher_ids });
       logActivity(u, "course", `创建了课程《${p.name}》`, id);
+      audit(u, "courses.create", "course", id, { name: p.name, owner_id: owner });
       return courseCard(u, must("courses", id));
     }),
   "courses.update": (u, p) =>
@@ -192,19 +294,33 @@ export const courseHandlers: Handlers = {
       const c = requireOwner(u, text(p.course_id, "课程"));
       update("courses", c.id, courseFields(p));
       saveCourseInfo(c.id, p);
+      setCourseStaff(u, c.id, p);
       if (p.class_ids !== undefined) assignClasses(u, c.id, p.class_ids);
+      audit(u, "courses.update", "course", c.id, { name: must("courses", c.id).name });
       return courseCard(u, must("courses", c.id));
     }),
-  "courses.archive": (u, p) => {
-    const c = requireOwner(u, text(p.course_id, "课程"));
-    update("courses", c.id, { archived: 1 });
-    return ok();
-  },
+  "courses.archive": (u, p) =>
+    tx(() => {
+      const c = requireOwner(u, text(p.course_id, "课程"));
+      update("courses", c.id, { archived: 1 });
+      audit(u, "courses.archive", "course", c.id, { name: c.name });
+      return ok();
+    }),
+  "courses.restore": (u, p) =>
+    tx(() => {
+      requireStaff(u);
+      const c = must("courses", p.course_id, "课程");
+      if (u.role !== "admin" && c.owner_id !== u.id) fail("只有课程负责人或管理员可以恢复课程", 403);
+      update("courses", c.id, { archived: 0 });
+      audit(u, "courses.restore", "course", c.id, { name: c.name });
+      return courseCard(u, must("courses", c.id));
+    }),
   "courses.assign": (u, p) =>
     tx(() => {
       const c = requireOwner(u, text(p.course_id, "课程"));
       assignClasses(u, c.id, p.class_ids || []);
-      return courseCard(u, c);
+      audit(u, "courses.assign", "course", c.id, { name: c.name, class_ids: p.class_ids || [] });
+      return courseCard(u, must("courses", c.id));
     }),
   "courses.packs": (u) => {
     requireStaff(u);
@@ -328,7 +444,7 @@ export const courseHandlers: Handlers = {
     tx(() => {
       const courseId = text(p.course_id, "课程");
       courseManage(u, courseId);
-      const title = text(p.title, "章节标题", 300);
+      const title = standardChapter(text(p.title, "章节标题", 300));
       const existing = p.id ? must("chapters", p.id, "章节") : null;
       if (existing && existing.course_id !== courseId) fail("章节不属于该课程", 403);
       const duplicate = get("SELECT id FROM chapters WHERE course_id=? AND title=?", [courseId, title]);
@@ -341,6 +457,23 @@ export const courseHandlers: Handlers = {
         if (existing.title !== title) {
           run("UPDATE files SET chapter=? WHERE course_id=? AND chapter=?", [title, courseId, existing.title]);
           run("UPDATE questions SET chapter=? WHERE course_id=? AND chapter=?", [title, courseId, existing.title]);
+          const renameChapter = (v: any): any => {
+            if (Array.isArray(v)) return v.map(renameChapter);
+            if (!v || typeof v !== "object") return v;
+            const out: Row = {};
+            for (const [key, value] of Object.entries(v)) out[key] = renameChapter(value);
+            if (typeof out.stem === "string" && out.chapter === existing.title) out.chapter = title;
+            return out;
+          };
+          for (const [table, column] of [["homework", "questions_json"], ["assessments", "questions_json"], ["wrong_questions", "question_json"]]) {
+            for (const row of all(`SELECT id,${column} AS value FROM ${table} WHERE course_id=?`, [courseId])) {
+              const value = parse<any>(row.value, null);
+              if (value == null) continue;
+              const next = JSON.stringify(renameChapter(value));
+              if (next !== JSON.stringify(value)) run(`UPDATE ${table} SET ${column}=? WHERE id=?`, [next, row.id]);
+            }
+          }
+          run("DELETE FROM platform_meta WHERE key=?", [`preview_guide:${existing.id}`]);
           for (const a of all("SELECT id,config_json FROM assessments WHERE course_id=?", [courseId])) {
             const cfg = parse<Row>(a.config_json, {});
             if (cfg.chapter === existing.title || cfg.chapter_id === existing.id) {
@@ -369,26 +502,63 @@ export const courseHandlers: Handlers = {
       run("DELETE FROM chapters WHERE id=?", [ch.id]);
       return ok();
     }),
-  "knowledge.save": (u, p) => {
+  "knowledge.save": (u, p) => tx(() => {
     const courseId = text(p.course_id, "课程");
     courseManage(u, courseId);
-    const title = text(p.title, "知识点名称", 300);
-    if (p.id) {
-      const k = must("knowledge_points", p.id, "知识点");
-      if (k.course_id !== courseId) fail("知识点不属于该课程", 403);
-      update("knowledge_points", k.id, {
+    const title = normalizeKnowledge(text(p.title, "知识点名称", 300));
+    if (!isValidKnowledge(title))
+      fail("请使用规范的知识点名称，例如“数据缓存”；知识点不能是代码、函数名或“本章小结”等通用标题");
+    const existing = p.id ? must("knowledge_points", p.id, "知识点") : null;
+    if (existing && existing.course_id !== courseId) fail("知识点不属于该课程", 403);
+    const chapterId = p.chapter_id !== undefined || !existing
+      ? chapterForCourse(courseId, p.chapter_id)
+      : existing.chapter_id;
+    const duplicate = get(
+      "SELECT id FROM knowledge_points WHERE course_id=? AND COALESCE(chapter_id,'')=COALESCE(?,'') AND title=?",
+      [courseId, chapterId || null, title],
+    );
+    if (duplicate && duplicate.id !== existing?.id) fail("该章节已存在同名知识点", 409);
+    if (existing) {
+      update("knowledge_points", existing.id, {
         title,
-        chapter_id: p.chapter_id !== undefined ? chapterForCourse(courseId, p.chapter_id) : k.chapter_id,
-        description: p.description !== undefined ? text(p.description, "知识点说明", 5000, true) : k.description,
+        chapter_id: chapterId,
+        description: p.description !== undefined ? text(p.description, "知识点说明", 5000, true) : existing.description,
       });
-      return must("knowledge_points", k.id);
+      if (existing.title !== title) {
+        const ch = existing.chapter_id ? get("SELECT title FROM chapters WHERE id=?", [existing.chapter_id]) : null;
+        if (ch) run("UPDATE questions SET kp=? WHERE course_id=? AND chapter=? AND kp=?", [title, courseId, ch.title, existing.title]);
+        else run("UPDATE questions SET kp=? WHERE course_id=? AND kp=?", [title, courseId, existing.title]);
+        const rename = (v: any): any => {
+          if (Array.isArray(v)) return v.map(rename);
+          if (!v || typeof v !== "object") return v;
+          const out: Row = {};
+          for (const [key, value] of Object.entries(v)) out[key] = rename(value);
+          if (typeof out.stem === "string" && out.kp === existing.title && (!ch || out.chapter === ch.title)) out.kp = title;
+          return out;
+        };
+        for (const [table, column, where] of [
+          ["homework", "questions_json", "course_id=?"],
+          ["assessments", "questions_json", "course_id=?"],
+          ["wrong_questions", "question_json", "course_id=?"],
+        ]) {
+          for (const row of all(`SELECT id,${column} AS value FROM ${table} WHERE ${where}`, [courseId])) {
+            const value = parse<any>(row.value, null);
+            if (value == null) continue;
+            const next = JSON.stringify(rename(value));
+            if (next !== JSON.stringify(value)) run(`UPDATE ${table} SET ${column}=? WHERE id=?`, [next, row.id]);
+          }
+        }
+      }
+      if (existing.chapter_id) run("DELETE FROM platform_meta WHERE key=?", [`preview_guide:${existing.chapter_id}`]);
+      if (chapterId) run("DELETE FROM platform_meta WHERE key=?", [`preview_guide:${chapterId}`]);
+      return must("knowledge_points", existing.id);
     }
     return insert("knowledge_points", {
-      id: uid("kp"), course_id: courseId, chapter_id: chapterForCourse(courseId, p.chapter_id),
+      id: uid("kp"), course_id: courseId, chapter_id: chapterId,
       title, description: text(p.description, "知识点说明", 5000, true),
-      sort_order: get("SELECT COUNT(*) n FROM knowledge_points WHERE course_id=?", [courseId])!.n,
+      sort_order: get("SELECT COALESCE(MAX(sort_order),-1)+1 n FROM knowledge_points WHERE course_id=?", [courseId])!.n,
     });
-  },
+  }),
   "knowledge.delete": (u, p) => {
     const k = must("knowledge_points", p.id, "知识点");
     courseManage(u, k.course_id);
@@ -420,8 +590,21 @@ export const courseHandlers: Handlers = {
 function collectMastery(u: User, courseId: string): { chapter: string; kp: string; value: number }[] {
   const out: { chapter: string; kp: string; value: number }[] = [];
   const allowed = new Set(
-    u.role === "student" ? [u.id] : classStudents(teachingClasses(u, courseId).map((c) => c.id)).map((s) => s.id),
+    u.role === "student"
+      ? [u.id]
+      : [
+          ...classStudents(teachingClasses(u, courseId).map((c) => c.id)).map((s) => s.id),
+          ...directCourseStudents(courseId)
+            .filter((s) => u.role === "admin" || !s.class_id || teachingClasses(u, courseId).some((c) => c.id === s.class_id))
+            .filter(() => u.role === "admin" || get("SELECT owner_id FROM courses WHERE id=?", [courseId])?.owner_id === u.id ||
+              Boolean(get("SELECT 1 FROM course_members WHERE course_id=? AND user_id=? AND role='teacher' AND status='approved'", [courseId, u.id])))
+            .map((s) => s.id),
+        ],
   );
+  if (u.role !== "student") {
+    for (const r of all("SELECT user_id FROM course_members WHERE course_id=? AND role='student' AND status<>'approved'", [courseId]))
+      allowed.delete(r.user_id);
+  }
   const attempts = all(
     `SELECT a.*,s.questions_json FROM attempts a JOIN assessments s ON s.id=a.assessment_id
      WHERE s.course_id=? AND a.status IN ('graded','submitted')`,
@@ -454,15 +637,27 @@ export function inviteCode(): string {
 
 export function joinClass(u: User, codeValue: unknown): Row {
   if (u.role !== "student") return fail("只有学生可以通过邀请码加入班级", 403);
+  const account = must("users", u.id, "用户");
+  if (account.status === "disabled") return fail("账号已停用", 403);
   const code = text(codeValue, "邀请码", 40).toUpperCase();
   const c = get("SELECT * FROM classes WHERE upper(invite_code)=?", [code]);
   if (!c) return fail("邀请码无效", 404);
+  if (c.archived) return fail("该班级已归档，无法加入");
   const existing = get("SELECT * FROM class_members WHERE class_id=? AND user_id=?", [c.id, u.id]);
-  if (existing) return { status: existing.status, class: classView(u, c) };
-  const status = c.require_approval ? "pending" : "active";
-  run("INSERT INTO class_members(class_id,user_id,status,joined_at) VALUES (?,?,?,?)", [c.id, u.id, status, now()]);
-  if (status === "pending")
-    notify([c.owner_id], "新的入班申请", `${u.real_name} 申请加入${c.name}`, `/?view=classes&id=${c.id}`);
+  if (existing && ["active", "pending"].includes(existing.status)) return { status: existing.status, class: classView(u, c) };
+  if (!hasSeat(c.id, u.id)) return fail(`班级「${c.name}」人数已满`, 409);
+  // Newly registered students still need a reviewer before gaining course access.
+  const status = c.require_approval || account.status !== "active" ? "pending" : "active";
+  if (status === "active") addToClass(c.id, u.id, c.owner_id);
+  else {
+    run(
+      `INSERT INTO class_members(class_id,user_id,status,joined_at) VALUES (?,?, 'pending',?)
+       ON CONFLICT(class_id,user_id) DO UPDATE SET status='pending',joined_at=excluded.joined_at`,
+      [c.id, u.id, now()],
+    );
+    notify([c.owner_id], "新的入班申请", `${u.real_name} 申请加入${c.name}`, `/?view=classes&id=${c.id}&tab=pending`);
+  }
+  audit(u, status === "pending" ? "classes.requestJoin" : "classes.join", "class", c.id, { name: c.name, user_id: u.id });
   logActivity(u, "class", status === "pending" ? `申请加入${c.name}` : `加入了${c.name}`);
   return { status, class: classView(u, c) };
 }
@@ -533,18 +728,33 @@ function studentClassStats(u: User, classId: string, studentId: string): Row {
 
 function setClassCourses(u: User, classId: string, value: unknown) {
   const wanted = ids(value, "课程列表");
-  for (const cid of wanted) requireOwner(u, cid);
   const previous = all("SELECT * FROM class_courses WHERE class_id=?", [classId]);
+  for (const cid of wanted) {
+    if (previous.some((p) => p.course_id === cid)) continue;
+    const c = courseManage(u, cid);
+    if (u.role !== "admin" && c.owner_id !== u.id) {
+      const coTeacher = get(
+        "SELECT 1 FROM course_members WHERE course_id=? AND user_id=? AND role='teacher' AND status='approved'",
+        [cid, u.id],
+      );
+      if (!coTeacher) fail("只有课程负责人或已获批的协同教师可以将该课程加入班级", 403);
+    }
+  }
   for (const p of previous) {
     if (!wanted.includes(p.course_id)) {
       const c = get("SELECT * FROM courses WHERE id=?", [p.course_id]);
-      if (u.role === "admin" || c?.owner_id === u.id || p.teacher_id === u.id)
-        run("DELETE FROM class_courses WHERE class_id=? AND course_id=?", [classId, p.course_id]);
+      if (c?.archived) continue;
+      if (u.role === "admin" || c?.owner_id === u.id || p.teacher_id === u.id ||
+          get("SELECT owner_id FROM classes WHERE id=?", [classId])?.owner_id === u.id)
+        unlinkClassCourse(classId, p.course_id, u.id);
     }
   }
   for (const cid of wanted) {
-    if (!previous.some((p) => p.course_id === cid))
-      run("INSERT INTO class_courses(class_id,course_id,teacher_id) VALUES (?,?,?)", [classId, cid, u.id]);
+    if (!previous.some((p) => p.course_id === cid)) {
+      const c = must("courses", cid, "课程");
+      linkClassCourse(classId, cid, u.role === "admin" ? c.owner_id : u.id, u.id);
+      notify(classStudents([classId]).map((s) => s.id), "新增课程", `你所在的班级已开设《${c.name}》`, `/?view=course&id=${cid}`);
+    }
   }
 }
 
@@ -553,6 +763,17 @@ function classFields(p: Row, creating = false): Row {
   if (creating || p.name !== undefined) out.name = text(p.name, "班级名称", 120);
   for (const key of ["grade", "major", "term", "description"]) {
     if (p[key] !== undefined) out[key] = text(p[key], key, key === "description" ? 3000 : 120, true);
+  }
+  if (p.academic_year !== undefined && p.academic_year !== "") {
+    const year = text(p.academic_year, "学年", 20);
+    if (!/^\d{4}(?:[-—–]\d{4})?$/.test(year)) fail("学年格式不正确，例如 2026-2027");
+    const term = String(p.term || "").replace(/^\d{4}(?:[-—–]\d{4})?\s*学年\s*/, "");
+    out.term = text(`${year} 学年${term}`, "学期", 120, true);
+  }
+  if (p.capacity !== undefined) {
+    const capacity = Number(p.capacity === "" || p.capacity === null ? 0 : p.capacity);
+    if (!Number.isInteger(capacity) || capacity < 0 || capacity > 10000) fail("班级容量需为 0 至 10000 的整数，0 表示不限");
+    out.capacity = capacity;
   }
   if (p.require_approval !== undefined) out.require_approval = bool(p.require_approval);
   return out;
@@ -563,9 +784,9 @@ export const classHandlers: Handlers = {
   "classes.get": async (u, p) => {
     const c = classAccess(u, text(p.class_id, "班级"));
     const members = all(
-      `SELECT us.id,us.username,us.real_name,us.student_no,us.department,m.status,m.joined_at
+      `SELECT us.id,us.username,us.real_name,us.student_no,us.department,us.major,us.grade,us.status AS account_status,m.status,m.joined_at
        FROM class_members m JOIN users us ON us.id=m.user_id
-       WHERE m.class_id=? ${u.role === "student" ? "AND us.id=?" : ""}
+       WHERE m.class_id=? AND us.role='student' ${u.role === "student" ? "AND us.id=?" : ""}
        ORDER BY CASE m.status WHEN 'pending' THEN 0 ELSE 1 END,us.student_no,us.real_name`,
       u.role === "student" ? [c.id, u.id] : [c.id],
     );
@@ -584,37 +805,78 @@ export const classHandlers: Handlers = {
     tx(() => {
       requireStaff(u);
       const id = uid("class");
-      insert("classes", { id, ...classFields(p, true), invite_code: inviteCode(), owner_id: u.id, created_at: now() });
+      let owner = u.id;
+      if (p.owner_id && p.owner_id !== u.id) {
+        if (u.role !== "admin") fail("只有管理员可以指定班级负责人", 403);
+        owner = assignableStaff(p.owner_id).id;
+      }
+      insert("classes", { id, ...classFields(p, true), invite_code: inviteCode(), owner_id: owner, created_at: now() });
       if (p.course_ids !== undefined) setClassCourses(u, id, p.course_ids);
+      audit(u, "classes.create", "class", id, { name: p.name, owner_id: owner });
       return classView(u, must("classes", id));
     }),
   "classes.update": (u, p) =>
     tx(() => {
       const c = classManage(u, text(p.class_id, "班级"));
-      update("classes", c.id, classFields(p));
+      const fields = classFields(p);
+      if (fields.capacity && fields.capacity < classCount(c.id))
+        fail(`班级现有 ${classCount(c.id)} 名学生，容量不能小于当前人数`);
+      if (p.owner_id !== undefined && p.owner_id !== c.owner_id) {
+        if (u.role !== "admin") fail("只有管理员可以更改班级负责人", 403);
+        fields.owner_id = assignableStaff(p.owner_id).id;
+        notify([fields.owner_id], "班级负责人变更", `你已被指定为「${c.name}」的负责人`, `/?view=classes&id=${c.id}`);
+      }
+      update("classes", c.id, fields);
       if (p.course_ids !== undefined) setClassCourses(u, c.id, p.course_ids);
+      audit(u, "classes.update", "class", c.id, { name: fields.name || c.name });
+      return classView(u, must("classes", c.id));
+    }),
+  "classes.archive": (u, p) =>
+    tx(() => {
+      const c = classManage(u, text(p.class_id, "班级"));
+      // Preserve course access while the class itself is archived.
+      for (const m of all("SELECT user_id FROM class_members WHERE class_id=? AND status='active'", [c.id]))
+        for (const cc of all("SELECT course_id FROM class_courses WHERE class_id=?", [c.id])) {
+          const existing = get("SELECT 1 FROM course_members WHERE course_id=? AND user_id=? AND role='student'", [cc.course_id, m.user_id]);
+          if (!existing) setCourseMember(cc.course_id, m.user_id, "student", "approved", { class_id: c.id });
+        }
+      update("classes", c.id, { archived: 1 });
+      audit(u, "classes.archive", "class", c.id, { name: c.name });
+      return ok();
+    }),
+  "classes.restore": (u, p) =>
+    tx(() => {
+      const c = classManage(u, text(p.class_id, "班级"), true);
+      update("classes", c.id, { archived: 0 });
+      audit(u, "classes.restore", "class", c.id, { name: c.name });
       return classView(u, must("classes", c.id));
     }),
   "classes.delete": (u, p) =>
     tx(() => {
-      const c = classManage(u, text(p.class_id, "班级"));
+      const c = classManage(u, text(p.class_id, "班级"), true);
+      const members = all("SELECT user_id FROM class_members WHERE class_id=?", [c.id]);
+      for (const m of members) removeFromClass(c.id, m.user_id, u.id, `班级「${c.name}」已删除`);
       run("DELETE FROM class_members WHERE class_id=?", [c.id]);
       run("DELETE FROM class_courses WHERE class_id=?", [c.id]);
       run("DELETE FROM homework_classes WHERE class_id=?", [c.id]);
       run("DELETE FROM assessment_classes WHERE class_id=?", [c.id]);
       run("DELETE FROM announcements WHERE class_id=?", [c.id]);
+      run("UPDATE course_members SET class_id=NULL WHERE class_id=?", [c.id]);
       run("DELETE FROM classes WHERE id=?", [c.id]);
+      notify(members.map((m) => m.user_id), "班级已删除", `班级「${c.name}」已被删除`, "/?view=classes");
+      audit(u, "classes.delete", "class", c.id, { name: c.name });
       return ok();
     }),
   "classes.join": (u, p) => tx(() => joinClass(u, p.invite_code)),
-  "classes.leave": (u, p) => {
+  "classes.leave": (u, p) => tx(() => {
     if (u.role !== "student") return fail("只有学生可以退出班级", 403);
     const id = text(p.class_id, "班级");
     const m = get("SELECT * FROM class_members WHERE class_id=? AND user_id=?", [id, u.id]);
     if (!m) return fail("你不在该班级中", 403);
-    run("DELETE FROM class_members WHERE class_id=? AND user_id=?", [id, u.id]);
+    removeFromClass(id, u.id, u.id, "学生主动退出班级");
+    audit(u, "classes.leave", "class", id, { user_id: u.id });
     return ok();
-  },
+  }),
   "classes.addStudents": (u, p) =>
     tx(() => {
       const c = classManage(u, text(p.class_id, "班级"));
@@ -625,8 +887,15 @@ export const classHandlers: Handlers = {
       for (const raw of p.students) {
         const item = typeof raw === "string" ? { username: raw } : raw;
         if (!item || typeof item !== "object") return fail("学生信息格式不正确");
-        const username = text(item.username, "用户名", 64);
-        let user = get("SELECT * FROM users WHERE username=?", [username]);
+        const byId = item.user_id ? get("SELECT * FROM users WHERE id=?", [String(item.user_id)]) : undefined;
+        if (item.user_id && !byId) return fail("学生不存在", 404);
+        const username = text(byId?.username ?? item.username, "用户名", 64);
+        let user = byId || get("SELECT * FROM users WHERE username=?", [username]);
+        if (!user && bool(p.match_student_no)) {
+          user = get("SELECT * FROM users WHERE student_no=? AND role='student'", [username]);
+        }
+        if (!user && p.create_missing !== undefined && !bool(p.create_missing))
+          return fail(`找不到学生 ${username}`, 404);
         let created = false;
         if (user && user.role !== "student") return fail(`用户名 ${username} 已被非学生账号使用`);
         if (!user) {
@@ -642,48 +911,65 @@ export const classHandlers: Handlers = {
           user = must("users", id);
           created = true;
         }
-        const existing = get("SELECT status FROM class_members WHERE class_id=? AND user_id=?", [c.id, user!.id]);
-        run(
-          `INSERT INTO class_members(class_id,user_id,status,joined_at) VALUES (?,?, 'active',?)
-           ON CONFLICT(class_id,user_id) DO UPDATE SET status='active'`,
-          [c.id, user!.id, now()],
-        );
-        if (!existing || existing.status !== "active")
+        const added = addToClass(c.id, user!.id, u.id);
+        if (added)
           notify([user!.id], "已加入班级", `你已加入${c.name}`, `/?view=classes&id=${c.id}`);
         results.push({
-          id: user!.id, username, real_name: user!.real_name, student_no: user!.student_no,
-          created, status: existing?.status === "active" ? "existing" : "added",
+          id: user!.id, username: user!.username, real_name: user!.real_name, student_no: user!.student_no,
+          created, status: added ? "added" : "existing",
           ...(created ? { initial_password: "student123" } : {}),
         });
       }
+      audit(u, "classes.addStudents", "class", c.id, {
+        name: c.name, user_ids: results.map((r) => r.id), created: results.filter((r) => r.created).length,
+      });
       return {
         ok: true, items: results, results,
         created: results.filter((r) => r.created).length,
         added: results.filter((r) => r.status === "added").length,
       };
     }),
-  "classes.removeStudent": (u, p) => {
+  "classes.removeStudent": (u, p) => tx(() => {
     const c = classManage(u, text(p.class_id, "班级"));
-    const id = text(p.user_id, "学生");
-    run("DELETE FROM class_members WHERE class_id=? AND user_id=?", [c.id, id]);
+    const list = p.user_ids !== undefined ? ids(p.user_ids, "学生列表") : [text(p.user_id, "学生")];
+    if (!list.length) return fail("请选择学生");
+    for (const id of list) {
+      const m = get("SELECT 1 FROM class_members WHERE class_id=? AND user_id=?", [c.id, id]);
+      if (!m) continue;
+      removeFromClass(c.id, id, u.id, `被移出班级「${c.name}」`);
+      notify([id], "已移出班级", `你已被移出「${c.name}」`, "/?view=classes");
+      audit(u, "classes.removeStudent", "class", c.id, { name: c.name, user_id: id });
+    }
     return ok();
-  },
+  }),
   "classes.approve": (u, p) =>
     tx(() => {
       const c = classManage(u, text(p.class_id, "班级"));
-      const id = text(p.user_id, "学生");
-      const m = get("SELECT * FROM class_members WHERE class_id=? AND user_id=?", [c.id, id]);
-      if (!m || m.status !== "pending") return fail("没有待审批的入班申请", 404);
+      const list = p.user_ids !== undefined ? ids(p.user_ids, "学生列表") : [text(p.user_id, "学生")];
+      if (!list.length) return fail("请选择学生");
       if (p.approve === undefined) return fail("请选择是否通过申请");
       const approve = bool(p.approve);
-      if (approve) run("UPDATE class_members SET status='active' WHERE class_id=? AND user_id=?", [c.id, id]);
-      else run("DELETE FROM class_members WHERE class_id=? AND user_id=?", [c.id, id]);
-      notify([id], approve ? "入班申请已通过" : "入班申请未通过", approve ? `你已加入${c.name}` : `你加入${c.name}的申请未通过`, approve ? `/?view=classes&id=${c.id}` : "/?view=classes");
-      return { ok: true, status: approve ? "active" : "rejected" };
+      const reason = text(p.reason, "拒绝原因", 500, true);
+      if (!approve && !reason) return fail("拒绝时必须填写原因");
+      for (const id of list) {
+        const m = get("SELECT * FROM class_members WHERE class_id=? AND user_id=?", [c.id, id]);
+        if (!m || m.status !== "pending") return fail("没有待审批的入班申请", 404);
+        if (approve) addToClass(c.id, id, u.id);
+        else run("UPDATE class_members SET status='rejected' WHERE class_id=? AND user_id=?", [c.id, id]);
+        notify(
+          [id],
+          approve ? "入班申请已通过" : "入班申请未通过",
+          approve ? `你已加入${c.name}` : `你加入${c.name}的申请未通过。原因：${reason}`,
+          approve ? `/?view=classes&id=${c.id}` : "/?view=classes",
+        );
+        audit(u, approve ? "classes.approve" : "classes.reject", "class", c.id, { name: c.name, user_id: id, reason });
+      }
+      return { ok: true, status: approve ? "active" : "rejected", count: list.length };
     }),
   "classes.regenerateCode": (u, p) => {
     const c = classManage(u, text(p.class_id, "班级"));
     update("classes", c.id, { invite_code: inviteCode() });
+    audit(u, "classes.regenerateCode", "class", c.id, { name: c.name });
     return classView(u, must("classes", c.id));
   },
   "classes.student": (u, p) => {

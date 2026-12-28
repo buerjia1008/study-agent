@@ -2,6 +2,7 @@ import { DatabaseSync } from "node:sqlite";
 import fs from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
+import { migrateBusiness } from "./migrations";
 
 export type Row = Record<string, any>;
 
@@ -154,16 +155,24 @@ CREATE TABLE IF NOT EXISTS web_pages (
 );
 `;
 
-const g = globalThis as unknown as { __studyDb?: DatabaseSync };
+const g = globalThis as unknown as { __studyDb?: DatabaseSync; __businessMigration?: number };
 
 export function getDb(): DatabaseSync {
-  if (g.__studyDb) return g.__studyDb;
+  if (g.__studyDb) {
+    if (g.__businessMigration !== 1) {
+      migrateBusiness(g.__studyDb);
+      g.__businessMigration = 1;
+    }
+    return g.__studyDb;
+  }
   const configured = process.env.PLATFORM_DB_PATH;
   const file = configured ? path.resolve(configured) : path.join(dataDir(), "platform.db");
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const db = new DatabaseSync(file);
   db.exec("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;");
   db.exec(schema);
+  migrateBusiness(db);
+  g.__businessMigration = 1;
   g.__studyDb = db;
   return db;
 }

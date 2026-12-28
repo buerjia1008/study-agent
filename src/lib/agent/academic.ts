@@ -1,6 +1,9 @@
-import { all, fail, get, insert, now, run, uid, type Row } from "@/lib/core/db";
+import { all, fail, get, insert, now, run, tx, uid, type Row } from "@/lib/core/db";
+import { gradingActionHandlers } from "@/lib/platform/grading-actions";
+import { CONTENT_ID } from "@/lib/platform/grading-core";
 import { accessibleCourses, courseAccess, courseManage, isStaff, resolveCourse } from "@/lib/core/access";
 import { dispatch } from "@/lib/platform/rpc";
+import { directCourseStudents } from "@/lib/platform/util";
 import { fileAccess, fileMeta, readUnits } from "@/lib/platform/files";
 import { searchKnowledge, pageOf } from "@/lib/platform/rag";
 import { A, B, I, MAP, N, O, S } from "./schema";
@@ -23,6 +26,8 @@ export const questionSchema = O({
   kp: S("知识点"),
   difficulty: I("难度 1-3", 1, 5),
   points: N("分值", 0, 100),
+  accepted_answers: A(S("可接受答案"), "填空题的其他可接受答案", 30),
+  manual_only: B("开放题是否仅由教师人工评分"),
 }, "题目", ["type", "stem", "answer"]);
 
 function tool(
@@ -96,9 +101,9 @@ export async function denied(ctx: ToolContext, title: string, description: strin
 const rejected = { cancelled: true, message: "用户未批准此操作，未做任何更改。请勿重复提交同一请求，除非用户再次要求。" };
 
 function homeworkSummary(h: any) {
-  const out = pick(h, ["id", "course_id", "course_name", "title", "status", "due_at", "max_score", "allow_late", "classes", "question_count", "stats"]);
+  const out = pick(h, ["id", "course_id", "course_name", "title", "status", "start_at", "due_at", "max_score", "allow_late", "auto_grade", "classes", "question_count", "stats"]);
   if (h.description) out.description = clip(h.description, 300);
-  if (h.submission) out.submission = pick(h.submission, ["id", "status", "score", "feedback", "late", "submitted_at"]);
+  if (h.submission) out.submission = pick(h.submission, ["id", "status", "grading_status", "score", "feedback", "late", "submitted_at", "released_at"]);
   else if ("submission" in h) out.submission = null;
   return out;
 }
@@ -106,7 +111,7 @@ function homeworkSummary(h: any) {
 function submissionSummary(s: any) {
   if (!s) return null;
   return {
-    ...pick(s, ["id", "user_id", "real_name", "student_no", "class_name", "content", "answers", "status", "score", "feedback", "late", "submitted_at", "graded_at"]),
+    ...pick(s, ["id", "user_id", "real_name", "student_no", "class_name", "content", "answers", "status", "grading_status", "score", "feedback", "late", "submitted_at", "graded_at", "released_at"]),
     attachments: (s.attachments || []).map(fileSummary),
   };
 }
@@ -424,8 +429,10 @@ export const academicTools: ToolDef[] = [
   tool("save_teacher_homework", "创建或编辑作业", "教师创建作业或编辑已有作业。可保存为草稿，或在确认后发布。每次执行都需要教师确认。", {
     homework_id: S("已有作业 ID；创建时省略"),
     course_id: course, title: S("作业标题"), description: S("作业要求"),
+    start_at: S("开始时间，ISO 8601，建议带时区"),
     due_at: S("截止时间，ISO 8601，建议带时区"),
     max_score: N("满分，默认 100", 1, 1000), allow_late: B("是否允许迟交"),
+    auto_grade: B("是否自动批改选择题、判断题和有确定答案的填空题，默认开启；无论是否开启都需要教师复核"),
     class_ids: A(S("班级 ID"), "发布班级 ID", 50),
     attachment_ids: A(S("文件 ID"), "附件文件 ID", 20),
     questions: A(questionSchema, "作业题目", 50),
@@ -441,12 +448,15 @@ export const academicTools: ToolDef[] = [
     if (!title) return fail("请提供作业标题");
     const classIds: string[] = a.class_ids ?? (h?.classes || []).map((x: any) => x.id);
     const publish = a.publish === true;
-    if (publish && !classIds.length) return fail("发布作业需要指定至少一个班级");
+    const direct = directCourseStudents(courseId).some((s) => !s.class_id);
+    if (publish && !classIds.length && !direct) return fail("发布作业需要指定至少一个班级");
     const payload: Row = {
       id: a.homework_id,
       course_id: courseId,
       title,
       description: a.description ?? h?.description ?? "",
+      start_at: a.start_at ?? h?.start_at ?? undefined,
+      auto_grade: a.auto_grade ?? (h ? h.auto_grade == null || Boolean(h.auto_grade) : true),
       due_at: a.due_at ?? h?.due_at ?? undefined,
       max_score: a.max_score ?? h?.max_score ?? 100,
       allow_late: a.allow_late ?? (h ? Boolean(h.allow_late) : true),
@@ -459,7 +469,8 @@ export const academicTools: ToolDef[] = [
     };
     const details = {
       课程: c.name, 标题: title, 要求: payload.description, 截止时间: payload.due_at || "无",
-      满分: payload.max_score, 班级: classNames(ctx, classIds),
+      满分: payload.max_score, 班级: classNames(ctx, classIds), 自动批改客观题: payload.auto_grade,
+      ...(payload.start_at ? { 开始时间: payload.start_at } : {}),
       题目: payload.questions || prev?.questions || [], 题库题目: payload.question_ids || [],
       评分标准: payload.rubric, 操作: publish ? "保存并发布" : h?.status === "published" ? "更新已发布作业" : "保存草稿",
     };
@@ -475,43 +486,57 @@ export const academicTools: ToolDef[] = [
 
   tool("publish_homework", "发布作业", "教师发布已有作业草稿到指定班级，需要确认。", {
     homework_id: id("作业"), class_ids: A(S("班级 ID"), "发布班级；省略则使用已有班级", 50),
+    auto_grade: B("是否自动批改客观题；省略则使用作业已有设置"),
   }, ["homework_id"], async (ctx, a) => {
     const d = await rpc(ctx, "homework.get", { id: a.homework_id });
     courseManage(ctx.user, d.homework.course_id);
     const ids: string[] = a.class_ids ?? (d.homework.classes || []).map((c: any) => c.id);
-    if (!ids.length) return fail("请指定发布班级");
+    if (!ids.length && !directCourseStudents(d.homework.course_id).some((s) => !s.class_id)) return fail("请指定发布班级");
+    const auto = a.auto_grade ?? (d.homework.auto_grade == null || Boolean(d.homework.auto_grade));
     if (await denied(ctx, "确认发布作业", `将《${d.homework.title}》发布给所选班级。`, {
       作业: d.homework.title, 课程: d.homework.course_name, 班级: classNames(ctx, ids),
-      截止时间: d.homework.due_at || "无", 题目数量: (d.questions || []).length,
+      截止时间: d.homework.due_at || "无", 题目数量: (d.questions || []).length, 自动批改客观题: auto,
     })) return rejected;
-    const result = await rpc(ctx, "homework.publish", { id: a.homework_id, class_ids: ids });
+    const result = await rpc(ctx, "homework.publish", { id: a.homework_id, class_ids: ids, auto_grade: auto });
     const link = `/?view=homework&id=${encodeURIComponent(a.homework_id)}`;
     artifact(ctx, { kind: "homework", id: a.homework_id, title: d.homework.title, link });
     return { published: true, result, link };
   }, { staff: true, write: true }),
 
-  tool("suggest_homework_grade", "生成批改建议", "教师获取某份作业的 AI 评分建议，不会发布成绩。", {
-    submission_id: id("提交记录"),
+  tool("suggest_homework_grade", "生成批改建议", "教师获取某份作业开放题的 AI 参考分和评分分析，不会改变或发布成绩。", {
+    submission_id: id("提交记录"), question_id: id("题目"),
   }, ["submission_id"], async (ctx, a) => {
     await findSubmission(ctx, a.submission_id);
-    return rpc(ctx, "homework.aiGrade", { submission_id: a.submission_id });
+    return rpc(ctx, "grading.ai", { submission_id: a.submission_id, question_id: a.question_id });
   }, { staff: true }),
 
-  tool("grade_homework", "批改作业", "教师为作业提交记录评分并填写反馈，或退回作业。执行前需要确认。", {
-    submission_id: id("提交记录"), score: N("分数", 0, 1000), feedback: S("评语与反馈"),
-    return: B("是否退回学生修改"),
-  }, ["submission_id", "score"], async (ctx, a) => {
+  tool("grade_homework", "批改作业", "教师为作业提交记录评分并确认复核，或退回作业。默认不公布成绩；只有教师明确要求时才设置 release。逐题批改可使用 review_submission。执行前需要确认。", {
+    submission_id: id("提交记录"), score: N("总分", 0, 1000), feedback: S("评语与反馈"),
+    return: B("是否退回学生修改"), release: B("复核后是否公布成绩，默认 false"),
+  }, ["submission_id"], async (ctx, a) => {
     const { detail, sub } = await findSubmission(ctx, a.submission_id);
     const max = Number(detail.homework.max_score || 100);
     if (a.score > max) return fail(`分数不能超过满分 ${max}`);
-    if (await denied(ctx, a.return ? "确认退回作业" : "确认发布成绩", `批改 ${sub.real_name || "学生"} 的《${detail.homework.title}》。`, {
-      学生: sub.real_name, 作业: detail.homework.title, 分数: `${a.score} / ${max}`,
+    if (a.return && !String(a.feedback || "").trim()) return fail("请填写退回修改的意见");
+    if (!a.return && a.score === undefined) return fail("请提供分数");
+    const release = !a.return && a.release === true;
+    if (await denied(ctx, a.return ? "确认退回作业" : release ? "确认复核并公布成绩" : "确认复核成绩", `批改 ${sub.real_name || "学生"} 的《${detail.homework.title}》。`, {
+      学生: sub.real_name, 作业: detail.homework.title,
+      ...(!a.return ? { 分数: `${a.score} / ${max}`, 公布成绩: release } : {}),
       反馈: a.feedback || "", 退回修改: Boolean(a.return), 学生作答: clip(sub.content || JSON.stringify(sub.answers || {}), 2000),
     })) return rejected;
-    const result = await rpc(ctx, "homework.grade", {
-      submission_id: a.submission_id, score: a.score, feedback: a.feedback || "", return: a.return || false,
+    if (a.return) return { returned: true, result: await rpc(ctx, "grading.return", { submission_id: a.submission_id, feedback: a.feedback }) };
+    const result = tx(() => {
+      const contentOnly = !(detail.questions || []).length;
+      gradingActionHandlers["grading.review"](ctx.user, cleanParams({
+        submission_id: a.submission_id,
+        ...(contentOnly ? { scores: { [CONTENT_ID]: a.score } } : { total_score: a.score }),
+        feedback: a.feedback,
+      }));
+      if (release) gradingActionHandlers["grading.release"](ctx.user, { submission_id: a.submission_id });
+      return get("SELECT id,status,score,reviewed_at,released_at FROM submissions WHERE id=?", [a.submission_id]);
     });
-    return { graded: true, result };
+    return { graded: true, released: release, result };
   }, { staff: true, write: true }),
 
   tool("remind_homework", "提醒未交作业", "教师向尚未提交作业的学生发送提醒，需要确认。", {
@@ -549,6 +574,7 @@ export const academicTools: ToolDef[] = [
     source: S("题目来源：bank 题库、ai 生成、mixed 混合、wrong 错题", ["bank", "ai", "mixed", "wrong"]),
     time_limit: I("时间限制（分钟）", 0, 300),
     class_ids: A(S("班级 ID"), "教师可指定班级", 50),
+    auto_grade: B("教师测评是否自动批改客观题，默认开启"),
   }, [], async (ctx, a) => {
     const p = await collectQuiz(ctx, a);
     const kind = p.kind || "practice";
@@ -557,6 +583,7 @@ export const academicTools: ToolDef[] = [
       course_id: p.course_id, kind, title: a.title, chapter: p.chapter, topic: p.topic,
       count: p.count, types: p.types, difficulty: p.difficulty, source: p.source || "mixed",
       time_limit: a.time_limit, class_ids: a.class_ids,
+      auto_grade: isStaff(ctx.user) ? a.auto_grade : undefined,
     });
     const aid = result?.id || result?.assessment?.id;
     if (!aid) return result;
@@ -575,41 +602,54 @@ export const academicTools: ToolDef[] = [
 
   tool("publish_assessment", "发布测评", "教师发布测评到班级，需要确认。", {
     assessment_id: id("测评"), class_ids: A(S("班级 ID"), "班级 ID", 50), due_at: S("截止时间，ISO 8601"),
+    auto_grade: B("是否自动批改客观题；省略则使用测评已有设置"),
   }, ["assessment_id", "class_ids"], async (ctx, a) => {
     const d = await rpc(ctx, "assessments.get", { id: a.assessment_id });
     courseManage(ctx.user, d.assessment.course_id);
+    const auto = a.auto_grade ?? (d.assessment.auto_grade == null || Boolean(d.assessment.auto_grade));
     if (await denied(ctx, "确认发布测评", `发布测评《${d.assessment.title}》。`, {
       测评: d.assessment.title, 班级: classNames(ctx, a.class_ids), 截止时间: a.due_at || "无",
-      题目数量: (d.questions || []).length,
+      题目数量: (d.questions || []).length, 自动批改客观题: auto,
     })) return rejected;
-    const result = await rpc(ctx, "assessments.publish", { id: a.assessment_id, class_ids: a.class_ids, due_at: a.due_at });
+    const result = await rpc(ctx, "assessments.publish", { id: a.assessment_id, class_ids: a.class_ids, due_at: a.due_at, auto_grade: auto });
     const link = `/?view=assessment&kind=${encodeURIComponent(d.assessment.kind)}&id=${encodeURIComponent(a.assessment_id)}`;
     artifact(ctx, { kind: "assessment", id: a.assessment_id, title: d.assessment.title, link });
     return { published: true, result, link };
   }, { staff: true, write: true }),
 
-  tool("grade_assessment", "批改测评", "教师批改学生测评中的主观题，需要确认。", {
+  tool("grade_assessment", "批改测评", "教师批改或改判学生测评并确认复核。默认不公布成绩；只有教师明确要求时才设置 release。执行前需要确认。", {
     assessment_id: id("测评"), attempt_id: id("作答记录"),
     scores: { type: "object", description: "题目 ID 到分数的映射", additionalProperties: { type: "number" } },
-    feedback: S("反馈"),
+    feedback: S("反馈"), release: B("复核后是否公布成绩，默认 false"),
   }, ["assessment_id", "attempt_id", "scores"], async (ctx, a) => {
     const d = await rpc(ctx, "assessments.get", { id: a.assessment_id, attempt_id: a.attempt_id });
     courseManage(ctx.user, d.assessment.course_id);
     const attempt = (d.attempts || []).find((x: any) => x.id === a.attempt_id) || (d.attempt?.id === a.attempt_id ? d.attempt : null);
     if (!attempt) return fail("找不到该作答记录", 404);
-    if (await denied(ctx, "确认发布测评成绩", `批改 ${attempt.real_name || "学生"} 的《${d.assessment.title}》。`, {
-      学生: attempt.real_name, 分数: a.scores, 反馈: a.feedback || "",
+    if (await denied(ctx, a.release ? "确认复核并公布测评成绩" : "确认复核测评成绩", `批改 ${attempt.real_name || "学生"} 的《${d.assessment.title}》。`, {
+      学生: attempt.real_name, 分数: a.scores, 反馈: a.feedback || "", 公布成绩: Boolean(a.release),
     })) return rejected;
-    return rpc(ctx, "assessments.grade", { attempt_id: a.attempt_id, scores: a.scores, feedback: a.feedback });
+    return tx(() => {
+      const r = gradingActionHandlers["grading.review"](ctx.user, cleanParams({
+        attempt_id: a.attempt_id, scores: a.scores, feedback: a.feedback,
+      }));
+      if (a.release) return gradingActionHandlers["grading.release"](ctx.user, { attempt_id: a.attempt_id });
+      return r;
+    });
   }, { staff: true, write: true }),
 
-  tool("search_questions", "检索题库", "按课程、关键词、章节、题型或难度检索题库。", {
-    course_id: course, query: S("关键词"), chapter: S("章节"),
+  tool("search_questions", "检索题库", "按课程、关键词、章节、知识点、标签、题型或难度检索题库。", {
+    course_id: course, query: S("关键词"), chapter: S("章节"), kp: S("知识点"),
+    tag: S("标签"),
     type: S("题型", ["single", "multi", "judge", "fill", "essay"]),
-    difficulty: I("难度", 1, 5), page,
+    types: qtypes,
+    difficulty: I("难度", 1, 5),
+    status: S("教师可筛选题目状态", ["all", "public", "private", "draft"]),
+    usage: S("教师可筛选使用情况", ["all", "used", "unused", "homework", "assessment", "active"]),
+    sort: S("排序", ["oldest", "newest", "updated", "difficulty_asc", "difficulty_desc", "points_asc", "points_desc", "chapter", "type", "usage_desc", "usage_asc"]),
+    page, page_size: I("每页数量，默认 10", 1, 50),
   }, [], async (ctx, a) => rpc(ctx, "questions.list", {
-    course_id: courseOf(ctx, a.course_id), query: a.query, chapter: a.chapter,
-    type: a.type, difficulty: a.difficulty, page: a.page || 1, page_size: 10,
+    ...a, course_id: courseOf(ctx, a.course_id), page: a.page || 1, page_size: a.page_size || 10,
   })),
 
   tool("get_analytics", "分析学习情况", "获取学习分析：成绩趋势、章节和知识点掌握度、薄弱环节；教师可查看班级学生情况。", {

@@ -5,9 +5,10 @@ import { ArrowDown, ArrowUp, Library, Pencil, Plus, Trash2 } from "lucide-react"
 import { typeLabels } from "../shared/api";
 import {
   arr, Badge, Button, cx, difficultyLabels, Empty, Field, Markdown, Modal,
-  Pagination, questionOptions, SearchInput, Spinner, toast, useData, useDebounced,
+  Pagination, questionOptions, SearchInput, Spinner, toast, Toggle, useData, useDebounced,
 } from "../shared/ui";
 import { useApp } from "./context";
+import { isValidKnowledge, normalizeKnowledge } from "../../lib/platform/knowledge";
 
 export function newQuestion(): any {
   return {
@@ -32,6 +33,8 @@ export function QuestionEditor({
     return base;
   });
   const [saving, setSaving] = useState(false);
+  const [tags, setTags] = useState<string>(arr(question?.tags).join("、"));
+  const [accepted, setAccepted] = useState<string>(arr(question?.accepted_answers).join("\n"));
   const detail = useData(cid ? "courses.get" : null, { course_id: cid });
   const chapters = arr(detail.data?.chapters);
   const set = (k: string, v: any) => setQ((p: any) => ({ ...p, [k]: v }));
@@ -66,9 +69,23 @@ export function QuestionEditor({
     if (!String(q.stem || "").trim()) return toast("请填写题干", "error");
     if (!String(q.answer || "").trim()) return toast("请填写正确答案", "error");
     if (choice && options.some(([, v]) => !String(v).trim())) return toast("请填写所有选项内容", "error");
+    const points = Number(q.points ?? 2);
+    if (!Number.isFinite(points) || points <= 0 || points > 1000) return toast("题目分值应大于 0 且不超过 1000", "error");
+    const kp = String(q.kp || "").trim();
+    if (kp && kp !== String(question?.kp || "").trim()) {
+      for (const part of kp.split(/[、,，;；]/).map((x) => x.trim()).filter(Boolean)) {
+        if (!isValidKnowledge(normalizeKnowledge(part)) || /@/.test(part))
+          return toast(`知识点“${part}”格式不正确，请填写课程知识点名称`, "error");
+      }
+    }
     setSaving(true);
     try {
-      await onSave({ ...q, difficulty: Number(q.difficulty), points: Number(q.points) || 2 }, cid);
+      await onSave({
+        ...q, difficulty: Number(q.difficulty), points,
+        tags: tags.split(/[,，、;；\n]/).map((x) => x.trim()).filter(Boolean),
+        accepted_answers: q.type === "fill" ? accepted.split("\n").map((x) => x.trim()).filter(Boolean) : [],
+        manual_only: !!q.manual_only,
+      }, cid);
     } finally {
       setSaving(false);
     }
@@ -150,6 +167,16 @@ export function QuestionEditor({
           </Field>
         )}
 
+        {q.type === "fill" && (
+          <Field label="其他可接受答案" hint="每行填写一个完整答案。评分时会忽略大小写、全角与半角字符及空白差异，并识别等值数字。">
+            <textarea className="textarea" rows={2} value={accepted} onChange={(e) => setAccepted(e.target.value)} placeholder="例如：二分之一" />
+          </Field>
+        )}
+        {["essay", "fill"].includes(q.type) && (
+          <Toggle checked={!!q.manual_only} onChange={(v) => set("manual_only", v)} label="仅由教师人工评分"
+            description={q.type === "essay" ? "开启后不生成智能参考分，由教师直接评分。" : "开启后不自动评分，由教师直接评分。"} />
+        )}
+
         <Field label="答案解析"><textarea className="textarea" rows={3} value={q.explanation || ""} onChange={(e) => set("explanation", e.target.value)} /></Field>
         <div className="form-grid">
           <Field label="所属章节">
@@ -164,6 +191,9 @@ export function QuestionEditor({
             <datalist id="question-kps">{kps.map((k) => <option key={k.id || k.title} value={typeof k === "string" ? k : k.title} />)}</datalist>
           </Field>
         </div>
+        <Field label="标签" hint="多个标签用顿号或逗号分隔。">
+          <input className="input" value={tags} onChange={(e) => setTags(e.target.value)} placeholder="例如：基础、期末复习" />
+        </Field>
         {bank && (
           <Field label="开放范围">
             <select className="select" value={q.status || "public"} onChange={(e) => set("status", e.target.value)}>

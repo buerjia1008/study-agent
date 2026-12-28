@@ -7,7 +7,7 @@ import {
 } from "lucide-react";
 import { formatDate } from "../shared/api";
 import {
-  arr, Avatar, Badge, Button, cx, Empty, Field, Markdown, Modal, PageHeader,
+  arr, Avatar, Badge, Button, cx, Empty, Field, Markdown, Modal, PageHeader, Pagination,
   relativeTime, roleLabels, SearchInput, State, Tabs, toast, useActions, useData,
 } from "../shared/ui";
 import { CourseSelect, useApp, useCourseFilter } from "./context";
@@ -25,7 +25,22 @@ export function Announcements() {
     if (params.id && q.data) focused.current?.scrollIntoView({ behavior: "smooth", block: "center" });
   }, [params.id, q.data]);
 
-  const list = arr(q.data).filter((a) => !query || `${a.title} ${a.content}`.toLowerCase().includes(query.toLowerCase()));
+  const [scope, setScope] = useState("all");
+  const [page, setPage] = useState(1);
+  const list = arr(q.data).filter((a) => {
+    if (scope === "course" && !a.course_id) return false;
+    if (scope === "class" && !a.class_id) return false;
+    if (scope === "platform" && (a.course_id || a.class_id)) return false;
+    return !query || `${a.title} ${a.content} ${a.author_name || ""}`.toLowerCase().includes(query.trim().toLowerCase());
+  });
+  useEffect(() => { setPage(1); }, [query, scope, course]);
+  useEffect(() => {
+    if (!params.id || !q.data) return;
+    const index = arr(q.data).findIndex((a) => a.id === params.id);
+    if (index >= 0) setPage(Math.floor(index / 10) + 1);
+  }, [params.id, q.data]);
+  const currentPage = Math.min(page, Math.max(1, Math.ceil(list.length / 10)));
+  const visible = list.slice((currentPage - 1) * 10, currentPage * 10);
 
   return (
     <div className="page page-narrow">
@@ -36,13 +51,19 @@ export function Announcements() {
       />
       <div className="toolbar">
         <CourseSelect value={course} onChange={setCourse} className="select-auto" />
+        <select className="select select-auto" aria-label="公告范围" value={scope} onChange={(e) => setScope(e.target.value)}>
+          <option value="all">全部范围</option>
+          <option value="course">课程公告</option>
+          <option value="class">班级公告</option>
+          <option value="platform">平台公告</option>
+        </select>
         <span className="grow" />
         <SearchInput value={query} onChange={setQuery} placeholder="搜索公告" />
       </div>
       <State q={q}>
         {list.length ? (
           <div className="col">
-            {list.map((a) => (
+            {visible.map((a) => (
               <article key={a.id} ref={params.id === a.id ? focused : undefined} className={cx("card announcement", params.id === a.id && "highlighted")}>
                 <div className="row between wrap">
                   <div className="row wrap gap-sm">
@@ -67,7 +88,8 @@ export function Announcements() {
               </article>
             ))}
           </div>
-        ) : <div className="card"><Empty icon={<Megaphone size={26} />} title={query ? "没有找到公告" : "暂无公告"} /></div>}
+        ) : <div className="card"><Empty icon={<Megaphone size={26} />} title={query || scope !== "all" ? "没有找到公告" : "暂无公告"} /></div>}
+        <Pagination page={currentPage} total={list.length} pageSize={10} onChange={setPage} />
       </State>
       {editing && <AnnouncementEditor initial={editing} onClose={() => setEditing(null)} />}
     </div>
@@ -129,13 +151,24 @@ export function Discussions() {
   const q = useData("discussions.list", course ? { course_id: course } : {});
   const { busy, run, remove } = useActions();
 
+  const [sort, setSort] = useState("newest");
+  const [page, setPage] = useState(1);
   const list = arr(q.data).filter((d) => {
     if (tab === "open" && d.resolved) return false;
     if (tab === "resolved" && !d.resolved) return false;
     if (tab === "mine" && d.user_id !== user.id) return false;
-    if (query && !`${d.title} ${d.content} ${d.author_name}`.toLowerCase().includes(query.toLowerCase())) return false;
+    if (tab === "unanswered" && (d.resolved || arr(d.replies).some((r) => r.author_role === "teacher" || r.author_role === "admin"))) return false;
+    const replies = arr(d.replies).map((r) => r.content).join(" ");
+    if (query && !`${d.title} ${d.content} ${d.author_name} ${replies}`.toLowerCase().includes(query.trim().toLowerCase())) return false;
     return true;
   });
+  const latest = (d: any) => arr(d.replies).reduce((t: string, r: any) => String(r.created_at) > t ? String(r.created_at) : t, String(d.created_at));
+  if (sort === "active") list.sort((a, b) => latest(b).localeCompare(latest(a)));
+  if (sort === "replies") list.sort((a, b) => arr(b.replies).length - arr(a.replies).length);
+  if (sort === "oldest") list.sort((a, b) => String(a.created_at).localeCompare(String(b.created_at)));
+  useEffect(() => { setPage(1); }, [query, tab, course, sort]);
+  const currentPage = Math.min(page, Math.max(1, Math.ceil(list.length / 10)));
+  const visible = list.slice((currentPage - 1) * 10, currentPage * 10);
   const selected = arr(q.data).find((d) => d.id === params.id);
 
   useEffect(() => { setReply(""); }, [params.id]);
@@ -154,18 +187,25 @@ export function Discussions() {
         <Tabs value={tab} onChange={setTab} items={[
           { value: "all", label: "全部讨论" },
           { value: "open", label: "待解答" },
+          { value: "unanswered", label: "教师未回复" },
           { value: "resolved", label: "已解决" },
           { value: "mine", label: "我发起的" },
         ]} />
         <span className="grow" />
         <CourseSelect value={course} onChange={setCourse} className="select-auto" />
+        <select className="select select-auto" aria-label="讨论排序" value={sort} onChange={(e) => setSort(e.target.value)}>
+          <option value="newest">最新发布</option>
+          <option value="active">最近回复</option>
+          <option value="replies">回复最多</option>
+          <option value="oldest">最早发布</option>
+        </select>
         <SearchInput value={query} onChange={setQuery} placeholder="搜索讨论" />
       </div>
 
       <State q={q}>
         {list.length ? (
           <div className="col">
-            {list.map((d) => (
+            {visible.map((d) => (
               <button className="card discussion-item" key={d.id} onClick={() => setParams({ id: d.id })}>
                 <Avatar name={d.author_name} size={38} />
                 <span className="grow">
@@ -188,6 +228,7 @@ export function Discussions() {
         ) : (
           <div className="card"><Empty icon={<MessagesSquare size={26} />} title="暂无讨论" description="发起一个讨论，和教师、同学一起解决问题。" action={courses.length > 0 && <button className="btn btn-primary" onClick={() => setCreating(true)}><Plus size={16} />发起讨论</button>} /></div>
         )}
+        <Pagination page={currentPage} total={list.length} pageSize={10} onChange={setPage} />
       </State>
 
       {selected && (

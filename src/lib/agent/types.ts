@@ -53,7 +53,7 @@ export type Schema = {
   maxItems?: number;
 };
 
-export type ServerName = "academic" | "smart-tools";
+export type ServerName = "academic" | "smart-tools" | "management";
 
 export type ToolContext = {
   user: User;
@@ -91,6 +91,7 @@ export type ToolDef = {
   required?: string[];
   staff?: boolean;
   student?: boolean;
+  admin?: boolean;
   write?: boolean;
   execute: (ctx: ToolContext, args: Record<string, any>) => Promise<any> | any;
 };

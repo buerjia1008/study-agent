@@ -13,6 +13,7 @@ import {
 } from "../shared/ui";
 import { attemptDone, studentHomeworkDone, useApp } from "./context";
 import { CourseCard } from "./Courses";
+import Enrollment from "./Enrollment";
 
 const activityLabels: Record<string, string> = {
   read: "阅读资料", reading: "阅读资料", file_read: "阅读资料", files_read: "阅读资料",
@@ -37,6 +38,12 @@ export function activityText(a: any): { title: string; detail: string } {
 }
 
 export default function Dashboard() {
+  const { user } = useApp();
+  if (user.status && user.status !== "active") return <Enrollment />;
+  return <ActiveDashboard />;
+}
+
+function ActiveDashboard() {
   const { user, staff, courses, classes, navigate, ask } = useApp();
   const q = useData("dashboard.get");
   const [search, setSearch] = useState("");
@@ -144,7 +151,10 @@ export default function Dashboard() {
             </div>
             <p>{staff ? "汇总所有课程和班级的教学数据，协助备课、布置任务、批改作业和分析学情。" : "汇总你所有课程的学习资料、作业和测评，协助答疑、制定计划和完成学习任务。"}</p>
             <div className="bx-home-agent-prompts">
-              {(staff ? [
+              {(user.role === "admin" ? [
+                { label: "查看待审核教师申请", prompt: "请列出目前待审核的教师授课申请。" },
+                { label: "查看平台用户概况", prompt: "请查询平台用户概况，并列出待审核或已停用的账号。" },
+              ] : staff ? [
                 { label: "查看今日教学待办", prompt: "请汇总我所有课程今天需要处理的教学任务。" },
                 { label: "分析整体学情", prompt: "请分析我所有课程的整体学习情况，并指出需要关注的问题。" },
               ] : [
@@ -173,6 +183,17 @@ export default function Dashboard() {
             </button>
           ))}
         </nav>
+
+        {arr(d.workflow).length > 0 && (
+          <section className="card" aria-label="待处理事项" style={{ padding: "14px 18px", marginBottom: 16, display: "flex", alignItems: "center", flexWrap: "wrap", gap: 10 }}>
+            <strong style={{ marginRight: 4 }}>待处理事项</strong>
+            {arr(d.workflow).map((w: any) => (
+              <button key={w.key} className="btn btn-sm" onClick={() => navigate(w.view, w.params)}>
+                {w.label}<Badge>{w.count}</Badge>
+              </button>
+            ))}
+          </section>
+        )}
 
         <div className="grid-4 stats-grid">
           {staff ? (
@@ -207,8 +228,8 @@ export default function Dashboard() {
                 <Empty
                   icon={<BookOpen size={24} />}
                   title={staff ? "还没有课程" : "还没有加入课程"}
-                  description={staff ? "创建课程或导入课程包，开始组织教学。" : "使用教师提供的邀请码加入班级，即可开始学习。"}
-                  action={<button className="btn btn-primary" onClick={() => navigate(staff ? "courses" : "classes")}>{staff ? "前往课程中心" : "加入班级"}</button>}
+                  description={staff ? "创建课程、导入课程包或申请教授已有课程。" : "申请选课或使用教师提供的邀请码加入班级，即可开始学习。"}
+                  action={<button className="btn btn-primary" onClick={() => navigate(staff ? "courses" : "enrollment")}>{staff ? "前往课程中心" : "申请选课"}</button>}
                 />
               )}
             </Section>

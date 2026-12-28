@@ -12,6 +12,7 @@ export async function POST(req: Request) {
     checkOrigin(req);
     ensureInit();
     const user = requireUser(req);
+    if (user.status && user.status !== "active") return fail("账号尚未通过审核，暂不能上传文件", 403);
     const length = Number(req.headers.get("content-length") || 0);
     if (length > MAX_FILE_SIZE * 3) return fail("上传内容过大", 413);
     let form: FormData;

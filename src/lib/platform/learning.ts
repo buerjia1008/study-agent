@@ -5,7 +5,7 @@ import { makeDocx } from "./convert";
 import {
   bool, canReadCourse, courseIds, courseName, date, J, must, ok, text, type Handlers,
 } from "./util";
-import { isLocked, lockedQuestions, type Question } from "./questions";
+import { hideQuestion, isLocked, lockedQuestions, type Question } from "./questions";
 
 function owned(table: string, u: User, id: unknown, label: string): Row {
   const r = must(table, id, label);
@@ -172,10 +172,7 @@ export const learningHandlers: Handlers = {
       .map((w) => {
         const q = parse<Question>(w.question_json, null as any);
         let question: any = q;
-        if (q && isLocked(locked, q)) {
-          const { answer: _a, explanation: _e, ...rest } = q;
-          question = rest;
-        }
+        if (q && isLocked(locked, q)) question = hideQuestion(q);
         return {
           id: w.id, course_id: w.course_id, course_name: courseName(w.course_id),
           question, user_answer: w.user_answer, wrong_count: w.wrong_count,

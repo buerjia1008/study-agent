@@ -1,11 +1,16 @@
 import { all, fail, get, insert, now, parse, run, tx, uid, update, type Row } from "../core/db";
 import { classAccess, classStudents, courseAccess, courseManage, isStaff, logActivity, notify, type User } from "../core/access";
 import {
-  filterBank, generateAIQuestions, gradeAll, hideQuestions, isLocked, lockedQuestions,
-  percent, prepareQuestions, recordResults, rankByTopic, type Question, type Result,
+  filterBank, generateAIQuestions, gradeAll, hideQuestion, hideQuestions, isLocked, isSelfAssessment,
+  lockedQuestions, percent, prepareQuestions, recordResults, rankByTopic, resultVisible, sameQuestions,
+  type Question, type Result,
 } from "./questions";
 import {
-  avg, canSeeTask, courseIds, courseName, date, int, J, marks, must, normalizeAnswers,
+  cleanupTaskGrading, finalScore, gradeState, history, initialGrading, notStarted,
+  readGrading, resultsOf,
+} from "./grading-core";
+import {
+  avg, bool, canSeeTask, courseIds, courseName, date, directCourseStudents, int, J, marks, must, normalizeAnswers,
   num, ok, overdue, requireTask, round, setTaskClasses, shuffle, targets, taskClassIds,
   taskStudents, text, visibleTaskClasses, type Handlers,
 } from "./util";
@@ -27,22 +32,58 @@ function latestAttempt(assessmentId: string, userId: string): Row | undefined {
   return get("SELECT * FROM attempts WHERE assessment_id=? AND user_id=? ORDER BY started_at DESC,rowid DESC LIMIT 1", [assessmentId, userId]);
 }
 
-export function attemptView(a: Row, t: Row): Row {
-  const { answers_json, results_json, ...rest } = t;
+export function attemptView(a: Row, t: Row, viewer?: User): Row {
+  const { answers_json, results_json, grading_json, ...rest } = t;
   const results = parse<Result[]>(results_json, []);
   const qs = parse<Question[]>(a.questions_json, []);
   const limit = timeLimit(a);
-  return {
+  const state = gradeState("assessment", a, t);
+  const out: Row = {
     ...rest,
     answers: parse(answers_json, {}),
-    results: t.status === "in_progress" ? [] : results,
+    results: t.status === "in_progress" || t.status === "returned" ? [] : results,
     real_name: get("SELECT real_name FROM users WHERE id=?", [t.user_id])?.real_name || "",
     student_no: get("SELECT student_no FROM users WHERE id=?", [t.user_id])?.student_no || "",
     max_score: 100,
     total_points: qs.reduce((n, q) => n + Number(q.points || 0), 0),
     expires_at: limit > 0 ? new Date(Date.parse(t.started_at) + limit * 60000).toISOString() : null,
     feedback: get("SELECT value FROM platform_meta WHERE key=?", [`attempt_feedback:${t.id}`])?.value || "",
+    grading_status: state,
+    self_practice: isSelfAssessment(a),
   };
+  const self = isSelfAssessment(a);
+  if (viewer?.role === "student") {
+    if (self) {
+      const locked = lockedQuestions(viewer, a.course_id);
+      if (locked.ids.size || locked.stems.size) {
+        out.results = (out.results as Result[]).filter((r) => {
+          const q = qs.find((x) => x.id === r.question_id);
+          return !q || !isLocked(locked, q);
+        });
+      }
+      return out;
+    }
+    const g = parse<Row>(grading_json, {});
+    if (!resultVisible(viewer, "assessment", a, t)) {
+      return {
+        ...out,
+        status: ["in_progress", "returned"].includes(t.status) ? t.status : "submitted",
+        score: null,
+        results: [],
+        feedback: t.status === "returned" ? g.return_reason || "" : "",
+        reviewed_at: null, reviewed_by: null, released_at: null,
+      };
+    }
+    out.feedback = readGrading("assessment", a, t).feedback;
+    return out;
+  }
+  if (!self && !["in_progress", "returned"].includes(t.status)) {
+    const g = readGrading("assessment", a, t);
+    out.grading = g;
+    out.results = resultsOf(g);
+    out.feedback = g.feedback;
+  }
+  return out;
 }
 
 export function assessmentItem(u: User, a: Row): Row {
@@ -56,23 +97,29 @@ export function assessmentItem(u: User, a: Row): Row {
     config: parse(config_json, {}),
     attempt: null,
     stats: null,
+    self_practice: isSelfAssessment(a),
+    start_at: configOf(a).start_at || null,
+    auto_grade: configOf(a).auto_grade == null ? 1 : Number(bool(configOf(a).auto_grade)),
+    not_started: notStarted("assessment", a),
   };
   if (u.role === "student") {
     const t = latestAttempt(a.id, u.id);
-    out.attempt = t ? attemptView(a, t) : null;
+    out.attempt = t ? attemptView(a, t, u) : null;
   } else {
     const students = taskStudents(u, "assessment", a);
     const allowed = new Set(students.map((s) => s.id));
     const latest = students.map((s) => latestAttempt(a.id, s.id)).filter(Boolean) as Row[];
-    const submitted = latest.filter((t) => t.status !== "in_progress" && allowed.has(t.user_id));
+    const submitted = latest.filter((t) => !["in_progress", "returned"].includes(t.status) && allowed.has(t.user_id));
     const graded = submitted.filter((t) => t.status === "graded");
     out.stats = {
       total: students.length,
       submitted: submitted.length,
       graded: graded.length,
+      reviewed: graded.filter((t) => !t.released_at).length,
+      released: graded.filter((t) => t.released_at).length,
       pending: submitted.length - graded.length,
       missing: students.length - submitted.length,
-      avg_score: avg(graded.map((t) => Number(t.score || 0))),
+      avg_score: avg(graded.filter((t) => t.score != null).map((t) => Number(t.score))),
     };
   }
   return out;
@@ -87,6 +134,8 @@ function normalizeConfig(raw: unknown, previous: Row = {}): Row {
     out.time_limit = int(out.time_limit, 0, 0, 600, "时间限制");
   if (out.max_attempts !== undefined)
     out.max_attempts = int(out.max_attempts, 1, 1, 100, "作答次数");
+  if (out.auto_grade !== undefined) out.auto_grade = bool(out.auto_grade);
+  if (out.start_at !== undefined) out.start_at = date(out.start_at, "开始时间");
   if (JSON.stringify(out).length > 10000) return fail("测评配置过长");
   return out;
 }
@@ -102,34 +151,52 @@ function mergeAnswers(a: Row, previous: unknown, incoming: unknown): Record<stri
 
 function finalize(u: User, a: Row, t: Row, answers: Record<string, string>): Row {
   const qs = parse<Question[]>(a.questions_json, []);
-  const results = gradeAll(qs, answers);
-  const pending = results.some((r) => r.correct === null);
   const at = now();
+  if (isSelfAssessment(a)) {
+    const results = gradeAll(qs, answers);
+    const pending = results.some((r) => r.correct === null);
+    update("attempts", t.id, {
+      answers_json: J(answers),
+      results_json: J(results),
+      score: pending ? null : percent(results),
+      status: pending ? "submitted" : "graded",
+      submitted_at: at,
+      released_at: at,
+    });
+    recordResults(u.id, a.course_id, qs, results, at);
+    logActivity(u, "assessment", `完成了自主练习《${a.title}》`, a.course_id);
+    return attemptView(a, must("attempts", t.id), u);
+  }
+
+  const grading = initialGrading("assessment", a, { ...t, answers_json: J(answers) });
   update("attempts", t.id, {
     answers_json: J(answers),
-    results_json: J(results),
-    score: pending ? null : percent(results),
-    status: pending ? "submitted" : "graded",
+    results_json: J(resultsOf(grading)),
+    grading_json: J(grading),
+    score: finalScore("assessment", a, grading),
+    status: "submitted",
     submitted_at: at,
+    reviewed_at: null,
+    reviewed_by: null,
+    released_at: null,
   });
-  recordResults(u.id, a.course_id, qs, results, at);
+  run("DELETE FROM platform_meta WHERE key=?", [`attempt_feedback:${t.id}`]);
+  history(u, "assessment", a, t.id, "submit", { score: finalScore("assessment", a, grading) });
   logActivity(u, "assessment", `完成了测评《${a.title}》`, a.course_id);
-  if (pending && a.kind !== "practice") {
-    const teachers = all(
-      `SELECT DISTINCT cc.teacher_id FROM assessment_classes ac
-       JOIN class_members m ON m.class_id=ac.class_id
-       JOIN class_courses cc ON cc.class_id=ac.class_id AND cc.course_id=?
-       WHERE ac.assessment_id=? AND m.user_id=? AND m.status='active'`,
-      [a.course_id, a.id, u.id],
-    ).map((r) => r.teacher_id as string);
-    notify(
-      teachers.length ? teachers : [a.created_by],
-      "测评等待批阅",
-      `${u.real_name} 提交了《${a.title}》，其中包含需要批阅的简答题`,
-      `/?view=assessment&kind=${a.kind}&id=${a.id}`,
-    );
-  }
-  return attemptView(a, must("attempts", t.id));
+  const teachers = all(
+    `SELECT DISTINCT cc.teacher_id FROM assessment_classes ac
+     JOIN class_members m ON m.class_id=ac.class_id
+     JOIN class_courses cc ON cc.class_id=ac.class_id AND cc.course_id=?
+     WHERE ac.assessment_id=? AND m.user_id=? AND m.status='active'`,
+    [a.course_id, a.id, u.id],
+  ).map((r) => r.teacher_id as string);
+  notify(
+    [...new Set([a.created_by, ...teachers].filter(Boolean))],
+    "测评等待批阅",
+    `${u.real_name} 提交了《${a.title}》，请批阅`,
+    `/?view=assessment&kind=${a.kind}&id=${a.id}`,
+  );
+  return attemptView(a, must("attempts", t.id), u);
 }
 
 function ownAttempt(u: User, a: Row, attemptId?: unknown): Row {
@@ -142,17 +209,25 @@ function ownAttempt(u: User, a: Row, attemptId?: unknown): Row {
 
 function publish(u: User, a: Row, classIds: unknown, dueAt?: unknown): Row {
   const selected = targets(u, a.course_id, classIds !== undefined ? classIds : taskClassIds("assessment", a.id));
-  if (!selected.length) return fail("请选择要发布测评的班级");
+  const direct = directCourseStudents(a.course_id);
+  if (!selected.length && !direct.some((s) => !s.class_id)) return fail("请选择要发布测评的班级");
   if (!parse<Question[]>(a.questions_json, []).length) return fail("测评至少需要一道题目");
-  const previous = a.status === "published" ? classStudents(taskClassIds("assessment", a.id)).map((s) => s.id) : [];
+  const due = dueAt !== undefined ? date(dueAt, "截止时间") : a.due_at;
+  const start = configOf(a).start_at;
+  if (start && due && Date.parse(start) >= Date.parse(due)) return fail("开始时间必须早于截止时间");
+  const audience = (classes: string[]) => [...new Set([
+    ...classStudents(classes).map((s) => s.id as string),
+    ...direct.filter((s) => !s.class_id || classes.includes(s.class_id)).map((s) => s.id as string),
+  ])];
+  const previous = a.status === "published" ? audience(taskClassIds("assessment", a.id)) : [];
   const prev = new Set(previous);
   setTaskClasses("assessment", a.id, selected);
   update("assessments", a.id, {
     status: "published",
-    due_at: dueAt !== undefined ? date(dueAt, "截止时间") : a.due_at,
+    due_at: due,
   });
   notify(
-    classStudents(selected).map((s) => s.id).filter((id) => !prev.has(id)),
+    audience(selected).filter((id) => !prev.has(id)),
     "新测评已发布",
     `${courseName(a.course_id)}：${a.title}`,
     `/?view=assessment&kind=${a.kind}&id=${a.id}`,
@@ -187,17 +262,33 @@ export const assessmentHandlers: Handlers = {
     } else if (u.role === "student") t = latestAttempt(a.id, u.id);
 
     const qs = parse<Question[]>(a.questions_json, []);
-    const reveal = isStaff(u) || (t && t.status !== "in_progress");
+    const reveal = isStaff(u) || Boolean(t && resultVisible(u, "assessment", a, t));
+    let questions: Question[] = reveal ? qs : hideQuestions(qs);
+    if (u.role === "student") {
+      if (!isSelfAssessment(a) && notStarted("assessment", a) && !reveal) questions = [];
+      else if (reveal && isSelfAssessment(a)) {
+        const locked = lockedQuestions(u, a.course_id);
+        questions = qs.map((q) => isLocked(locked, q) ? hideQuestion(q) : q);
+      } else if (reveal && !isSelfAssessment(a)) {
+        // Other attempts may still be pending, or the same questions may belong to another task.
+        const locked = lockedQuestions(u, a.course_id);
+        questions = qs.map((q) => isLocked(locked, q) ? hideQuestion(q) : q);
+      }
+    }
     const out: Row = {
       assessment: assessmentItem(u, a),
-      questions: reveal ? qs : hideQuestions(qs),
-      attempt: t ? attemptView(a, t) : null,
+      questions,
+      attempt: t ? attemptView(a, t, u) : null,
     };
+    if (u.role === "student") {
+      out.attempts = all("SELECT * FROM attempts WHERE assessment_id=? AND user_id=? ORDER BY started_at DESC,rowid DESC", [a.id, u.id])
+        .map((x) => attemptView(a, x, u));
+    }
     if (isStaff(u)) {
       const allowed = new Set(taskStudents(u, "assessment", a).map((s) => s.id));
       out.attempts = all("SELECT * FROM attempts WHERE assessment_id=? AND status<>'in_progress' ORDER BY submitted_at DESC", [a.id])
         .filter((x) => allowed.has(x.user_id))
-        .map((x) => attemptView(a, x));
+        .map((x) => attemptView(a, x, u));
     }
     return out;
   },
@@ -292,6 +383,10 @@ export const assessmentHandlers: Handlers = {
           source,
           chapter: p.chapter || "",
           topic,
+          ...(u.role !== "student" ? {
+            auto_grade: p.auto_grade === undefined ? true : bool(p.auto_grade),
+            start_at: date(p.start_at, "开始时间"),
+          } : {}),
         })),
         due_at: date(p.due_at, "截止时间"),
         created_at: now(),
@@ -313,15 +408,22 @@ export const assessmentHandlers: Handlers = {
       const qs = p.questions !== undefined || p.question_ids !== undefined
         ? prepareQuestions(courseId, p.questions || [], p.question_ids || [])
         : parse<Question[]>(existing?.questions_json, []);
+      let savedQuestions = qs;
       if (existing && get("SELECT id FROM attempts WHERE assessment_id=? LIMIT 1", [existing.id])) {
-        if (J(qs) !== J(parse(existing.questions_json, [])) || kind !== existing.kind)
-          fail("已有学生开始作答，不能修改测评题目或类型", 409);
+        const previous = parse<Question[]>(existing.questions_json, []);
+        if (sameQuestions(qs, previous)) savedQuestions = previous;
+        if (!sameQuestions(qs, previous) || kind !== existing.kind)
+          fail("已有学生开始作答，不能修改测评题目或类型；如需更正答案，请使用答案更正功能", 409);
       }
       const config = normalizeConfig(p.config, existing ? configOf(existing) : { time_limit: 0, max_attempts: kind === "practice" ? 100 : 1 });
+      if (p.auto_grade !== undefined) config.auto_grade = bool(p.auto_grade);
+      if (p.start_at !== undefined) config.start_at = date(p.start_at, "开始时间");
+      const due = p.due_at !== undefined ? date(p.due_at, "截止时间") : existing?.due_at || null;
+      if (config.start_at && due && Date.parse(config.start_at) >= Date.parse(due)) fail("开始时间必须早于截止时间");
       const values = {
-        course_id: courseId, title, kind, questions_json: J(qs),
+        course_id: courseId, title, kind, questions_json: J(savedQuestions),
         config_json: J(config),
-        due_at: p.due_at !== undefined ? date(p.due_at, "截止时间") : existing?.due_at || null,
+        due_at: due,
       };
       const id = existing?.id || uid("as");
       if (existing) update("assessments", id, values);
@@ -337,7 +439,13 @@ export const assessmentHandlers: Handlers = {
     tx(() => {
       const a = requireTask(u, "assessment", p.id, true);
       if (a.status === "closed") fail("测评已关闭", 409);
-      return publish(u, a, p.class_ids, p.due_at);
+      if (p.auto_grade !== undefined || p.start_at !== undefined) {
+        const config = configOf(a);
+        if (p.auto_grade !== undefined) config.auto_grade = bool(p.auto_grade);
+        if (p.start_at !== undefined) config.start_at = date(p.start_at, "开始时间");
+        update("assessments", a.id, { config_json: J(config) });
+      }
+      return publish(u, must("assessments", a.id), p.class_ids, p.due_at);
     }),
   "assessments.close": (u, p) => {
     const a = requireTask(u, "assessment", p.id, true);
@@ -351,6 +459,7 @@ export const assessmentHandlers: Handlers = {
       if (u.role === "student") {
         if ((a.kind !== "practice" && !configOf(a).self_chapter) || a.created_by !== u.id) fail("无权删除该测评", 403);
       } else requireTask(u, "assessment", p.id, true);
+      cleanupTaskGrading("assessment", a);
       run("DELETE FROM attempts WHERE assessment_id=?", [a.id]);
       run("DELETE FROM assessment_classes WHERE assessment_id=?", [a.id]);
       run("DELETE FROM assessments WHERE id=?", [a.id]);
@@ -361,7 +470,17 @@ export const assessmentHandlers: Handlers = {
       if (u.role !== "student") return fail("只有学生可以开始测评", 403);
       const a = requireTask(u, "assessment", p.id);
       const prev = latestAttempt(a.id, u.id);
-      if (prev?.status === "in_progress") return attemptView(a, prev);
+      if (notStarted("assessment", a)) return fail("测评尚未开始", 409);
+      if (prev?.status === "in_progress") return attemptView(a, prev, u);
+      if (prev?.status === "returned") {
+        if (a.status !== "published") return fail("测评已关闭或尚未发布", 409);
+        const g = parse<Row>(prev.grading_json, {});
+        update("attempts", prev.id, {
+          status: "in_progress", started_at: now(),
+          grading_json: J({ ...g, revision_allowed: true }),
+        });
+        return attemptView(a, must("attempts", prev.id), u);
+      }
       if (a.status !== "published") return fail("测评已关闭或尚未发布", 409);
       if (overdue(a.due_at)) return fail("测评已截止", 409);
       const count = get("SELECT COUNT(*) n FROM attempts WHERE assessment_id=? AND user_id=?", [a.id, u.id])!.n;
@@ -372,7 +491,7 @@ export const assessmentHandlers: Handlers = {
         id, assessment_id: a.id, user_id: u.id, answers_json: "{}", results_json: "[]",
         score: null, status: "in_progress", started_at: now(), submitted_at: null,
       });
-      return attemptView(a, must("attempts", id));
+      return attemptView(a, must("attempts", id), u);
     }),
   "assessments.draft": (u, p) =>
     tx(() => {
@@ -381,72 +500,32 @@ export const assessmentHandlers: Handlers = {
       if (t.status !== "in_progress") return fail("测评已提交", 409);
       if (a.status !== "published") return fail("测评已关闭", 409);
       if (expired(a, t)) return fail("测评时间已到，请提交已保存的答案", 409);
-      if (overdue(a.due_at)) return fail("测评已截止", 409);
+      if (overdue(a.due_at) && !parse<Row>(t.grading_json, {}).revision_allowed) return fail("测评已截止", 409);
       const answers = mergeAnswers(a, t.answers_json, p.answers);
       update("attempts", t.id, { answers_json: J(answers) });
-      return attemptView(a, must("attempts", t.id));
+      return attemptView(a, must("attempts", t.id), u);
     }),
   "assessments.submit": (u, p) =>
     tx(() => {
       const a = requireTask(u, "assessment", p.id);
       const t = ownAttempt(u, a, p.attempt_id);
       if (t.status !== "in_progress") return fail("测评已提交", 409);
+      if (notStarted("assessment", a)) return fail("测评尚未开始", 409);
       let answers: Record<string, string>;
       // After the deadline, only answers saved before the deadline are accepted.
-      if (a.status !== "published" || expired(a, t, 5000) || overdue(a.due_at, 5000)) {
+      const revision = Boolean(parse<Row>(t.grading_json, {}).revision_allowed);
+      if (a.status !== "published" || expired(a, t, 5000) || (overdue(a.due_at, 5000) && !revision)) {
         answers = parse(t.answers_json, {});
       } else {
         answers = mergeAnswers(a, t.answers_json, p.answers || {});
       }
       return finalize(u, a, t, answers);
     }),
-  "assessments.grade": (u, p) =>
-    tx(() => {
-      const t = must("attempts", p.attempt_id, "测评记录");
-      const a = requireTask(u, "assessment", t.assessment_id);
-      courseManage(u, a.course_id);
-      if (!taskStudents(u, "assessment", a).some((s) => s.id === t.user_id))
-        return fail("无权批阅该学生的测评", 403);
-      if (t.status === "in_progress") return fail("学生尚未提交测评", 409);
-      if (!p.scores || typeof p.scores !== "object" || Array.isArray(p.scores)) return fail("请填写评分");
-      const qs = parse<Question[]>(a.questions_json, []);
-      const answers = parse<Record<string, string>>(t.answers_json, {});
-      const results = parse<Result[]>(t.results_json, []);
-      const current = results.length ? results : gradeAll(qs, answers);
-      const changed: Result[] = [];
-      for (const [qid, value] of Object.entries(p.scores)) {
-        const r = current.find((x) => x.question_id === qid);
-        if (!r) return fail("评分中包含不存在的题目");
-        if (value === null || value === "" || value === undefined) return fail("请填写有效分数");
-        const score = num(value, 0, 0, r.max_score, "分数");
-        const wasPending = r.correct === null;
-        const previousCorrect = r.correct;
-        r.score = round(score, 2);
-        r.correct = score >= r.max_score;
-        r.feedback = "教师已批阅";
-        if (wasPending || previousCorrect !== r.correct) changed.push(r);
-      }
-      const pending = current.some((r) => r.correct === null);
-      const feedback = text(p.feedback, "评语", 10000, true);
-      update("attempts", t.id, {
-        results_json: J(current),
-        score: pending ? null : percent(current),
-        status: pending ? "submitted" : "graded",
-      });
-      if (p.feedback !== undefined) {
-        run("INSERT OR REPLACE INTO platform_meta(key,value) VALUES (?,?)", [`attempt_feedback:${t.id}`, feedback]);
-      }
-      recordResults(t.user_id, a.course_id, qs, changed);
-      notify(
-        [t.user_id],
-        "测评已批阅",
-        `《${a.title}》${pending ? "部分题目已批阅" : `得分 ${percent(current)}`}${feedback ? "。" + feedback : ""}`,
-        `/?view=assessment&kind=${a.kind}&id=${a.id}`,
-      );
-      return { ...attemptView(a, must("attempts", t.id)), feedback };
-    }),
+  "assessments.grade": async (u, p) => {
+    const { gradingActionHandlers } = await import("./grading-actions");
+    return gradingActionHandlers["assessments.grade"](u, p);
+  },
 };
-
 function visibleCourseClasses(u: User, courseId: string): string[] {
   return all(
     `SELECT class_id FROM class_courses WHERE course_id=? ${u.role === "admin" ? "" : "AND teacher_id=?"}`,

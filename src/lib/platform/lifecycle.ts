@@ -3,10 +3,10 @@ import { classStudents, courseAccess, courseManage, isStaff, logActivity, type U
 import { llmAvailable } from "../core/llm";
 import { listFiles, readUnits } from "./files";
 import {
-  brokenQuestion, filterBank, generateAIQuestions, percent, type Question,
+  brokenQuestion, filterBank, generateAIQuestions, isSelfAssessment, percent, type Question,
 } from "./questions";
 import {
-  isRestrictedMaterial, avg, bool, canSeeTask, chapterTopic, ids, J, round, shuffle, teachingClasses,
+  isRestrictedMaterial, avg, bool, canSeeTask, chapterTopic, directCourseStudents, ids, J, round, shuffle, teachingClasses,
   text, uniq, type Handlers,
 } from "./util";
 
@@ -264,9 +264,12 @@ function matchesChapter(a: Row, ch: Row): boolean {
 }
 
 function attemptSummary(a: Row, t: Row): Row {
+  const self = isSelfAssessment(a);
+  const released = self || Boolean(t.released_at);
   return {
     assessment_id: a.id, attempt_id: t.id, title: a.title, kind: a.kind,
-    status: t.status, score: t.status === "graded" ? t.score : null,
+    status: released || ["in_progress", "returned"].includes(t.status) ? t.status : "submitted",
+    score: released && t.status === "graded" ? t.score : null,
     started_at: t.started_at, submitted_at: t.submitted_at,
     self: isSelf(a),
   };
@@ -274,7 +277,8 @@ function attemptSummary(a: Row, t: Row): Row {
 
 function knowledgeBreakdown(a: Row, t: Row, ch?: Row): Map<string, { got: number; max: number }> {
   const out = new Map<string, { got: number; max: number }>();
-  if (t.status === "in_progress") return out;
+  if (t.status === "in_progress" || t.status === "returned") return out;
+  if (!isSelfAssessment(a) && !t.released_at) return out;
   const qs = parse<Question[]>(a.questions_json, []);
   for (const r of parse<Row[]>(t.results_json, [])) {
     if (r.correct == null) continue;
@@ -296,7 +300,16 @@ function chapterHub(u: User, courseId: string): Row {
   const visible = all("SELECT * FROM assessments WHERE course_id=? ORDER BY created_at DESC,rowid DESC", [courseId])
     .filter((a) => canSeeTask(u, "assessment", a));
   const bank = u.role === "student" ? objectiveBank(u, courseId) : [];
-  const students = isStaff(u) ? uniq(classStudents(teachingClasses(u, courseId).map((c) => c.id)).map((s) => s.id as string)) : [];
+  const students = isStaff(u) ? uniq([
+    ...classStudents(teachingClasses(u, courseId).map((c) => c.id)).map((s) => s.id as string),
+    ...directCourseStudents(courseId).filter((s) => {
+      if (u.role === "admin") return true;
+      const c = get("SELECT owner_id FROM courses WHERE id=?", [courseId]);
+      if (c?.owner_id === u.id) return true;
+      if (get(`SELECT 1 AS ok FROM course_members WHERE course_id=? AND user_id=? AND role='teacher' AND status='approved' AND (class_id IS NULL OR class_id='')`, [courseId, u.id])) return true;
+      return Boolean(s.class_id && teachingClasses(u, courseId).some((cl) => cl.id === s.class_id));
+    }).map((s) => s.id as string),
+  ]) : [];
   const studentSet = new Set(students);
 
   // Teachers see aggregate results of their students' self-directed chapter assessments.
@@ -349,15 +362,16 @@ function chapterHub(u: User, courseId: string): Row {
       if (!direct && !(ch && courseWide && (phase === "pre" || phase === "post"))) continue;
       const t = (studentAttempts.get(a.id) || []).find((x) => x.status !== "in_progress");
       if (!t) continue;
+      const released = isSelfAssessment(a) || Boolean(t.released_at);
       if (direct) {
-        completed.push({ a, t, derived: false, score: t.status === "graded" && t.score != null ? Number(t.score) : null });
+        completed.push({ a, t, derived: false, score: released && t.status === "graded" && t.score != null ? Number(t.score) : null });
       } else if (ch) {
         const qs = parse<Question[]>(a.questions_json, []).filter((q) => q.chapter === ch.title || q.chapter === ch.id);
         if (!qs.length) continue;
         const rs = parse<any[]>(t.results_json, []).filter((r) => qs.some((q) => q.id === r.question_id));
         completed.push({
           a, t, derived: true,
-          score: rs.length && rs.every((r) => r.correct != null) ? percent(rs) : null,
+          score: released && rs.length && rs.every((r) => r.correct != null) ? percent(rs) : null,
         });
       }
     }
@@ -465,6 +479,7 @@ async function startChapter(u: User, p: Row): Promise<Row> {
       const match = ch ? matchesChapter(a, ch) : !c.chapter && !c.chapter_id;
       if (!match) return false;
       if (a.due_at && Date.now() > Date.parse(a.due_at)) return false;
+      if (c.start_at && Date.now() < Date.parse(c.start_at)) return false;
       const last = attemptsOf(a.id, u.id)[0];
       return !last || last.status === "in_progress";
     });

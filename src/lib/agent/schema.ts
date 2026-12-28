@@ -107,5 +107,6 @@ export function validateArgs(t: ToolDef, args: any): Record<string, any> {
 export function canUse(t: ToolDef, role: string) {
   if (t.staff && role !== "teacher" && role !== "admin") return false;
   if (t.student && role !== "student") return false;
+  if (t.admin && role !== "admin") return false;
   return true;
 }

@@ -112,8 +112,14 @@ export function CourseCard({ course, compact = false }: { course: any; compact?:
 }
 
 export function CourseEditor({ course, onClose }: { course?: any; onClose: () => void }) {
-  const { classes, navigate, refreshSession } = useApp();
+  const { classes, navigate, refreshSession, admin, user } = useApp();
+  const options = useData(admin ? "admin.options" : null);
+  const members = useData(admin && course ? "enrollment.members" : null, { course_id: course?.id, page_size: 1 });
+  const [staffing, setStaffing] = useState<{ owner_id?: string; teacher_ids?: string[] }>({});
   const [form, setForm] = useState({
+    term: course?.term || "",
+    objectives: course?.objectives || "",
+    enrollment_open: course ? !!Number(course.enrollment_open ?? 1) : true,
     name: course?.name || "",
     code: course?.code || "",
     description: course?.description || "",
@@ -131,14 +137,14 @@ export function CourseEditor({ course, onClose }: { course?: any; onClose: () =>
 
   async function save(e: React.FormEvent) {
     e.preventDefault();
-    const payload = { ...form, credits: Number(form.credits) };
+    const payload = {
+      ...form,
+      credits: Number(form.credits),
+      class_ids: form.class_ids.filter((id) => !classes.some((c) => c.id === id && c.archived)),
+      ...(admin ? staffing : {}),
+    };
     const result = await run(course ? "courses.update" : "courses.create", course ? { course_id: course.id, ...payload } : payload, course ? "课程已更新" : "课程已创建");
     if (result) {
-      if (course) {
-        const before = arr(course.classes).map((c) => c.id).sort().join(",");
-        const after = [...form.class_ids].sort().join(",");
-        if (before !== after) await run("courses.assign", { course_id: course.id, class_ids: form.class_ids });
-      }
       await refreshSession();
       onClose();
       if (!course) {
@@ -164,8 +170,30 @@ export function CourseEditor({ course, onClose }: { course?: any; onClose: () =>
           <Field label="开课院系"><input className="input" maxLength={200} value={form.department} onChange={(e) => set("department", e.target.value)} placeholder="例如：计算机学院" /></Field>
           <Field label="课程性质"><select className="select" value={form.enrollment} onChange={(e) => set("enrollment", e.target.value)}><option value="">未设置</option><option value="required">必修课</option><option value="elective">选修课</option></select></Field>
           <Field label="学时"><input className="input" type="number" min={0} max={2000} step={1} value={form.hours} onChange={(e) => set("hours", e.target.value)} placeholder="例如：32" /></Field>
+          <Field label="开课学期"><input className="input" maxLength={120} value={form.term} onChange={(e) => set("term", e.target.value)} placeholder="例如：2026—2027 学年第一学期" /></Field>
           <Field label="上课时间与地点"><input className="input" maxLength={200} value={form.schedule} onChange={(e) => set("schedule", e.target.value)} placeholder="例如：周一 1–2 节，教学楼 301" /></Field>
         </div>
+        <Field label="课程目标"><textarea className="textarea" rows={3} maxLength={5000} value={form.objectives} onChange={(e) => set("objectives", e.target.value)} placeholder="描述学生完成本课程后应掌握的知识和能力" /></Field>
+        <label className="toggle-row">
+          <span className="grow"><strong>开放选课</strong><small>开放后，学生可以在课程目录中申请学习本课程。</small></span>
+          <input type="checkbox" className="switch" checked={form.enrollment_open} onChange={(e) => set("enrollment_open", e.target.checked)} />
+        </label>
+        {admin && <div className="form-stack">
+          <Field label="课程负责人">
+            <select className="select" value={staffing.owner_id ?? course?.owner_id ?? user.id} onChange={(e) => setStaffing({ ...staffing, owner_id: e.target.value })}>
+              {arr(options.data?.staff).map((t) => <option key={t.id} value={t.id}>{t.real_name}（{t.username}）</option>)}
+            </select>
+          </Field>
+          <div className="field">
+            <span className="field-label">协同授课教师</span>
+            <CheckList
+              items={arr(options.data?.staff).filter((t) => t.role === "teacher" && t.id !== (staffing.owner_id ?? course?.owner_id ?? user.id)).map((t) => ({ id: t.id, name: `${t.real_name}（${t.username}）` }))}
+              value={staffing.teacher_ids ?? arr(members.data?.teachers).filter((t) => !t.is_owner && t.role === "teacher").map((t) => t.id)}
+              onChange={(v) => setStaffing({ ...staffing, teacher_ids: v })}
+              empty="暂无其他教师"
+            />
+          </div>
+        </div>}
         <div className="field">
           <span className="field-label">课程主题色</span>
           <div className="color-options">
@@ -178,7 +206,12 @@ export function CourseEditor({ course, onClose }: { course?: any; onClose: () =>
         </div>
         <div className="field">
           <span className="field-label">授课班级</span>
-          <CheckList items={classes} value={form.class_ids} onChange={(v) => set("class_ids", v)} empty="暂无班级，可以先创建课程，稍后分配班级。" />
+          <CheckList
+            items={classes.filter((c) => !c.archived && (admin || c.owner_id === user.id || arr(course?.classes).some((x) => x.id === c.id)))}
+            value={form.class_ids}
+            onChange={(v) => set("class_ids", v)}
+            empty="暂无班级，可以先创建课程，稍后分配班级。"
+          />
         </div>
         <div className="form-footer">
           <button type="button" className="btn" onClick={onClose}>取消</button>
@@ -273,7 +306,8 @@ function ImportCourses({ onClose }: { onClose: () => void }) {
 }
 
 export function CourseCenter() {
-  const { staff, navigate, params } = useApp();
+  const { staff, navigate, params, user } = useApp();
+  const [archived, setArchived] = useState(false);
   const q = useData("courses.list");
   const [query, setQuery] = useState(params.q || "");
   const [filter, setFilter] = useState("all");
@@ -335,9 +369,11 @@ export function CourseCenter() {
             <div><strong>{Math.round(sum("credits") * 10) / 10}</strong><span>总学分</span></div>
           </div>
           <div className="row wrap">
+            <button className="btn" onClick={() => navigate("enrollment")}><BookOpen size={16} />{staff ? "选课与审核" : "浏览与选课"}</button>
             {staff ? <>
+              <button className="btn" onClick={() => setArchived(true)}><Archive size={16} />已归档课程</button>
               <button className="btn" onClick={() => setImporting(true)}><PackageOpen size={16} />导入课程包</button>
-              <button className="btn btn-primary" onClick={() => setCreate(true)}><Plus size={16} />创建课程</button>
+              {(!user.status || user.status === "active") && <button className="btn btn-primary" onClick={() => setCreate(true)}><Plus size={16} />创建课程</button>}
             </> : <>
               <button className="btn" onClick={() => navigate("classes")}><Users size={16} />加入班级</button>
               <button className="btn" onClick={() => navigate("library")}><Library size={16} />浏览资源库</button>
@@ -432,7 +468,29 @@ export function CourseCenter() {
       </State>
       {create && <CourseEditor onClose={() => setCreate(false)} />}
       {importing && <ImportCourses onClose={() => setImporting(false)} />}
+      {archived && <ArchivedCourses onClose={() => setArchived(false)} />}
     </div>
+  );
+}
+
+function ArchivedCourses({ onClose }: { onClose: () => void }) {
+  const q = useData("enrollment.archived");
+  const { busy, run } = useActions();
+  const { refreshSession } = useApp();
+  return (
+    <Modal title="已归档课程" onClose={onClose}>
+      <State q={q}>
+        {arr(q.data?.courses).length ? <div className="list">{arr(q.data.courses).map((c) => (
+          <div className="list-row static" key={c.id}>
+            <span className="list-icon tone-blue"><Archive size={17} /></span>
+            <span className="grow"><strong>{c.name}</strong><small>{[c.code, c.term, c.teacher_name].filter(Boolean).join(" · ")}</small></span>
+            <Button className="btn-sm" disabled={busy} onClick={async () => {
+              if (await run("courses.restore", { course_id: c.id }, "课程已恢复")) await refreshSession();
+            }}>恢复课程</Button>
+          </div>
+        ))}</div> : <Empty title="没有已归档的课程" />}
+      </State>
+    </Modal>
   );
 }
 
@@ -671,7 +729,7 @@ function KnowledgeGraph({ courseId, chapters, onEdit }: { courseId: string; chap
 }
 
 export function CourseDetail() {
-  const { params, navigate, staff, refreshSession } = useApp();
+  const { params, navigate, staff, refreshSession, user } = useApp();
   const id = params.id || "";
   const tab = params.tab || "";
   const q = useData(id ? "courses.get" : null, { course_id: id });
@@ -703,6 +761,7 @@ export function CourseDetail() {
   const uniqueFiles = Array.from(new Map([...files, ...arr(d.recent_files)].map((f) => [f.id, f])).values());
   const nextFile = uniqueFiles.find((f) => !f.completed) || uniqueFiles[0];
   const canManage = staff;
+  const canOwn = staff && (user.role === "admin" || course.owner_id === user.id);
   const c = { course: id };
 
   const open = (f: any) => navigate("library", { file: f.id, course: id });
@@ -828,6 +887,8 @@ export function CourseDetail() {
             {course.hours != null && <Badge>{course.hours} 学时</Badge>}
             {course.enrollment && <Badge tone="teal">{course.enrollment === "required" ? "必修课" : "选修课"}</Badge>}
             {course.department && <Badge>{course.department}</Badge>}
+            {course.term && <Badge>{course.term}</Badge>}
+            {staff && <Badge tone={Number(course.enrollment_open ?? 1) ? "green" : "default"}>{Number(course.enrollment_open ?? 1) ? "开放选课" : "暂停选课"}</Badge>}
             {arr(d.classes).map((cl) => <Badge key={cl.id}>{cl.name}</Badge>)}
           </div>
           <h1>{course.name}</h1>
@@ -846,13 +907,16 @@ export function CourseDetail() {
           <div className="row wrap">
             {canManage ? (
               <>
-                <button className="btn btn-sm" onClick={() => setEditing(true)}><Pencil size={14} />编辑课程</button>
-                <button className="btn btn-sm" onClick={() => setAssigning(true)}><Users size={14} />分配班级</button>
+                {canOwn && <>
+                  <button className="btn btn-sm" onClick={() => setEditing(true)}><Pencil size={14} />编辑课程</button>
+                  <button className="btn btn-sm" onClick={() => setAssigning(true)}><Users size={14} />分配班级</button>
+                </>}
                 <div className="dropdown-anchor">
                   <button className="icon-btn bordered" aria-label="更多课程操作" onClick={() => setMenu(!menu)}><MoreHorizontal size={17} /></button>
                   {menu && <div className="dropdown menu-dropdown">
+                    <button onClick={() => navigate("enrollment", { course: id, tab: "review" })}><Users size={15} />选课审核与成员</button>
                     <button onClick={() => void exportCourse()}><Download size={15} />导出课程包</button>
-                    <button className="danger-text" onClick={() => void archive()}><Archive size={15} />归档课程</button>
+                    {canOwn && <button className="danger-text" onClick={() => void archive()}><Archive size={15} />归档课程</button>}
                   </div>}
                 </div>
               </>

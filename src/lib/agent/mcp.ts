@@ -137,7 +137,9 @@ export function externalUser(token: string): User | null {
   initAgentStore();
   const row = get("SELECT user_id,expires_at FROM agent_mcp_tokens WHERE token_hash=?", [hash(token)]);
   if (!row || Date.parse(row.expires_at) <= Date.now()) return null;
-  return userById(row.user_id) || null;
+  const user = userById(row.user_id);
+  if (!user || (user.status && user.status !== "active")) return null;
+  return user;
 }
 
 export function bearer(req: Request): string {
@@ -266,7 +268,7 @@ export type DiscoveredTool = {
 };
 
 export async function discoverTools(user: User, base: string, signal?: AbortSignal) {
-  const servers: ServerName[] = ["academic", "smart-tools"];
+  const servers: ServerName[] = ["academic", "smart-tools", "management"];
   state.active++;
   try {
     return await Promise.all(servers.map(async (server) => {

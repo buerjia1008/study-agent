@@ -27,6 +27,7 @@ type ToolServer = {
 const serverNames: Record<string, string> = {
   academic: "教务与课程服务",
   "smart-tools": "智能学习工具",
+  management: "教学与平台管理",
 };
 
 function statusInfo(status: string): { label: string; kind: string } {

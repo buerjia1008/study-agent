@@ -1,6 +1,6 @@
 import { all, fail, get, insert, now, run, tx, uid, update, type Row } from "../core/db";
 import {
-  accessibleClasses, accessibleCourses, classAccess, classStudents, courseAccess,
+  accessibleClasses, accessibleCourses, canTeachClass, classAccess, classStudents, courseAccess,
   isStaff, logActivity, notify, requireStaff, type User,
 } from "../core/access";
 import { courseIds, courseName, must, ok, text, uniq, userName, type Handlers } from "./util";
@@ -71,7 +71,7 @@ export const communityHandlers: Handlers = {
       if (courseId && classId) {
         const cc = get("SELECT * FROM class_courses WHERE course_id=? AND class_id=?", [courseId, classId]);
         if (!cc) fail("所选班级未开设该课程");
-        if (u.role !== "admin" && cc!.teacher_id !== u.id) fail("无权向该班级发布公告", 403);
+        if (!canTeachClass(u, courseId, classId)) fail("无权向该班级发布公告", 403);
       }
       const title = text(p.title ?? existing?.title, "公告标题", 300);
       const content = text(p.content ?? existing?.content, "公告内容", 20000);
@@ -82,19 +82,31 @@ export const communityHandlers: Handlers = {
       } else {
         id = uid("an");
         insert("announcements", { id, course_id: courseId, class_id: classId, author_id: u.id, title, content, created_at: now() });
-        let classIds: string[] = [];
-        if (classId) classIds = [classId];
-        else if (courseId)
-          classIds = all(
-            `SELECT class_id FROM class_courses WHERE course_id=? ${u.role === "admin" ? "" : "AND teacher_id=?"}`,
-            u.role === "admin" ? [courseId] : [courseId, u.id],
-          ).map((r) => r.class_id);
-        else classIds = all("SELECT id FROM classes").map((r) => r.id);
+        let recipients: string[] = [];
+        if (classId) {
+          recipients = classStudents([classId])
+            .filter((s) => !courseId || accessibleCourses({ ...s, role: "student" } as User).some((c) => c.id === courseId))
+            .map((s) => s.id);
+        } else if (courseId) {
+          const classIds = all("SELECT class_id FROM class_courses WHERE course_id=?", [courseId])
+            .map((r) => r.class_id as string)
+            .filter((id) => canTeachClass(u, courseId, id));
+          recipients = classStudents(classIds)
+            .filter((s) => accessibleCourses({ ...s, role: "student" } as User).some((c) => c.id === courseId))
+            .map((s) => s.id);
+          recipients.push(...all(
+            `SELECT cm.user_id FROM course_members cm JOIN users u ON u.id=cm.user_id
+             WHERE cm.course_id=? AND cm.role='student' AND cm.status='approved' AND u.status='active'`,
+            [courseId],
+          ).map((r) => r.user_id as string));
+        } else {
+          recipients = all("SELECT id FROM users WHERE status='active' AND id<>?", [u.id]).map((r) => r.id as string);
+        }
         notify(
-          uniq(classStudents(classIds).map((s) => s.id)),
+          uniq(recipients),
           "新公告",
           title,
-          `/?view=announcements${courseId ? "&course=" + courseId : ""}`,
+          `/?view=announcements&id=${id}${courseId ? "&course=" + courseId : ""}`,
         );
       }
       return listAnnouncements(u).find((a) => a.id === id);
@@ -156,8 +168,16 @@ export const communityHandlers: Handlers = {
         const participants = uniq([
           parent.user_id,
           ...all("SELECT user_id FROM discussions WHERE parent_id=?", [parent.id]).map((r) => r.user_id as string),
-        ]).filter((id) => id !== u.id);
+        ]).filter((id) => id !== u.id && get("SELECT id FROM users WHERE id=? AND status='active'", [id]));
         notify(participants, "讨论有新回复", `${u.real_name} 回复了《${parent.title}》`, `/?view=discussions&course=${courseId}`);
+      } else if (u.role === "student") {
+        const teachers = all(
+          `SELECT owner_id AS id FROM courses WHERE id=?
+           UNION SELECT teacher_id FROM class_courses WHERE course_id=?
+           UNION SELECT user_id FROM course_members WHERE course_id=? AND role='teacher' AND status='approved'`,
+          [courseId, courseId, courseId],
+        ).map((r) => r.id as string);
+        notify(teachers, "课程有新提问", `${u.real_name} 发起了讨论《${title}》`, `/?view=discussions&course=${courseId}`);
       }
       logActivity(u, "discussion", parent ? `回复了讨论《${parent.title}》` : `发起了讨论《${title}》`, courseId);
       return discussionView(must("discussions", id));
@@ -166,8 +186,11 @@ export const communityHandlers: Handlers = {
     const d = must("discussions", p.id, "讨论");
     courseAccess(u, d.course_id);
     if (!isStaff(u) && d.user_id !== u.id) fail("只有发帖人或教师可以标记讨论", 403);
+    if (d.parent_id) fail("只能将讨论主题标记为已解决");
     const resolved = p.resolved === undefined ? !d.resolved : Boolean(p.resolved);
     update("discussions", d.id, { resolved });
+    if (resolved && !d.resolved && d.user_id !== u.id)
+      notify([d.user_id], "讨论已解决", `《${d.title}》已被标记为已解决`, `/?view=discussions&course=${d.course_id}`);
     return discussionView(must("discussions", d.id));
   },
   "discussions.delete": (u, p) =>

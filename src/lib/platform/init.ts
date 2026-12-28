@@ -2,13 +2,17 @@ import { all, get, getDb, insert, now, run, tx, uid, type Row } from "../core/db
 import { hashPassword } from "../core/access";
 import { ensureRagSchema, scheduleEmbedding } from "./rag";
 import { installPack, loadPacks } from "./sources";
-import { gradeAll, questionFromRow, recordResults, percent, type Question } from "./questions";
+import { standardizeExistingData } from "./cleanup";
+import { gradeAll, questionFromRow, percent, type Question } from "./questions";
+import { applyWrong, finalScore, initialGrading } from "./grading-core";
+import { ensureGradingSchema } from "./grading-schema";
 import { days, J } from "./util";
 
 const g = globalThis as unknown as { __platformInitialized?: boolean };
 
 export function ensurePlatformSchema() {
   ensureRagSchema();
+  ensureGradingSchema();
   getDb().exec(`
     CREATE INDEX IF NOT EXISTS idx_submissions_user ON submissions(user_id);
     CREATE INDEX IF NOT EXISTS idx_attempts_assessment ON attempts(assessment_id,user_id);
@@ -27,6 +31,7 @@ export function ensureInit(): void {
       initialize();
     });
   }
+  standardizeExistingData();
   g.__platformInitialized = true;
   scheduleEmbedding();
 }
@@ -230,20 +235,35 @@ function seedCourseActivity(c: Row, classes: string[], teacher: string) {
             score >= 75 ? "整体思路正确。建议补充关键步骤的解释，使结论更有依据。" :
             "已经完成主要内容，但部分概念和分析过程还需要进一步梳理。请结合课程资料复习。"
           : status === "returned" ? "请补充具体分析过程，并检查结论是否有足够依据。" : "";
+      const subId = uid("sub");
+      const gradedAt = status === "graded" ? days(hi === 0 ? -5 : -0.5) : null;
+      const content = status === "draft" ? task.answer.slice(0, Math.ceil(task.answer.length / 2)) : task.answer;
+      const h = get("SELECT * FROM homework WHERE id=?", [hid])!;
+      const grading = initialGrading("homework", h, { content, answers_json: J(answers) });
+      if (status === "graded") {
+        grading.total_override = score;
+        grading.feedback = feedback;
+      } else if (status === "returned") grading.return_reason = feedback;
       insert("submissions", {
-        id: uid("sub"), homework_id: hid, user_id: s.id,
-        content: status === "draft" ? task.answer.slice(0, Math.ceil(task.answer.length / 2)) : task.answer,
+        id: subId, homework_id: hid, user_id: s.id,
+        content,
         answers_json: J(answers), attachments_json: "[]", status,
-        score: status === "graded" ? score : null,
+        score: status === "graded" ? score : status === "submitted" ? finalScore("homework", h, grading) : null,
         feedback,
         late,
         submitted_at: status === "draft" ? null : submitted,
-        graded_at: status === "graded" ? days(hi === 0 ? -5 : -0.5) : null,
+        graded_at: gradedAt,
         graded_by: status === "graded" ? teacher : null,
         updated_at: submitted,
+        grading_json: ["draft", "returned"].includes(status) ? "{}" : J(grading),
+        reviewed_at: gradedAt,
+        reviewed_by: status === "graded" ? teacher : null,
+        released_at: gradedAt,
       });
-      if (status === "graded" || status === "submitted")
-        recordResults(s.id, cid, qs, gradeAll(qs, answers), submitted);
+      if (status === "returned")
+        run("UPDATE submissions SET grading_json=? WHERE id=?", [J(grading), subId]);
+      if (status === "graded")
+        applyWrong("homework", h, get("SELECT * FROM submissions WHERE id=?", [subId])!, grading);
     });
   }
 
@@ -273,15 +293,23 @@ function seedCourseActivity(c: Row, classes: string[], teacher: string) {
       const results = gradeAll(qs, answers);
       const pending = results.some((r) => r.correct === null);
       const submitted = days(k.day + (si % 3) * 0.15);
+      const attemptId = uid("att");
+      const a = get("SELECT * FROM assessments WHERE id=?", [aid])!;
+      const grading = initialGrading("assessment", a, { answers_json: J(answers) });
       insert("attempts", {
-        id: uid("att"), assessment_id: aid, user_id: s.id,
+        id: attemptId, assessment_id: aid, user_id: s.id,
         answers_json: J(answers), results_json: J(results),
         score: pending ? null : percent(results),
         status: pending ? "submitted" : "graded",
         started_at: new Date(Date.parse(submitted) - 15 * 60000).toISOString(),
         submitted_at: submitted,
+        grading_json: J(grading),
+        reviewed_at: pending ? null : submitted,
+        reviewed_by: pending ? null : teacher,
+        released_at: pending ? null : submitted,
       });
-      recordResults(s.id, cid, qs, results, submitted);
+      if (!pending)
+        applyWrong("assessment", a, get("SELECT * FROM attempts WHERE id=?", [attemptId])!, grading);
     });
   });
 

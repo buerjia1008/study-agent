@@ -9,6 +9,9 @@ import { learningHandlers } from "./learning";
 import { communityHandlers } from "./community";
 import { analyticsHandlers } from "./analytics";
 import { lifecycleHandlers } from "./lifecycle";
+import { enrollmentHandlers } from "./enrollment";
+import { adminHandlers } from "./admin";
+import { gradingHandlers } from "./grading";
 import { searchKnowledge } from "./rag";
 import { questionHandlers } from "./questions";
 import { accessibleCourses } from "../core/access";
@@ -80,6 +83,9 @@ const handlers: Handlers = {
   ...learningHandlers,
   ...communityHandlers,
   ...lifecycleHandlers,
+  ...enrollmentHandlers,
+  ...adminHandlers,
+  ...gradingHandlers,
 };
 
 export async function dispatch(user: User, action: string, params: Record<string, any> = {}): Promise<any> {
@@ -87,6 +93,17 @@ export async function dispatch(user: User, action: string, params: Record<string
   if (!user?.id) return fail("请先登录", 401);
   const current = userById(user.id);
   if (!current) return fail("请先登录", 401);
+  const status = current.status || "active";
+  if (status !== "active") {
+    if (status !== "pending" && status !== "rejected") return fail("账号已停用，请联系管理员", 401);
+    const allowed = [
+      "session.me", "session.profile", "session.password",
+      "enrollment.catalog", "enrollment.apply", "enrollment.cancel", "enrollment.mine", "enrollment.history",
+      "classes.join", "classes.leave", "classes.list", "courses.list",
+      "notifications.list", "notifications.read",
+    ];
+    if (!allowed.includes(action)) return fail("账号尚未通过审核，审核通过后才能使用此功能", 403);
+  }
   if (!Object.prototype.hasOwnProperty.call(handlers, action)) return fail(`未知操作：${action}`, 404);
   if (params == null) params = {};
   if (typeof params !== "object" || Array.isArray(params)) return fail("请求参数格式不正确");

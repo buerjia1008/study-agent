@@ -13,7 +13,8 @@
     "mcp": "node mcp/academic.mjs",
     "desktop": "node desktop/launcher.mjs",
     "mcp:academic": "node mcp/academic.mjs",
-    "mcp:smart-tools": "node mcp/smart-tools.mjs"
+    "mcp:smart-tools": "node mcp/smart-tools.mjs",
+    "mcp:management": "node mcp/management.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.3",

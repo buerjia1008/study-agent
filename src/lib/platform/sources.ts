@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { dataDir, fail, get, insert, now, storageDir, tx, uid, type Row } from "../core/db";
 import { indexFile } from "./rag";
+import { standardizeCourse } from "./cleanup";
 import {
   brokenQuestion, normalizeQuestion, storeQuestion, type Question,
 } from "./questions";
@@ -649,8 +650,9 @@ export function installPack(
         if (brokenQuestion(q)) continue;
         if (get("SELECT id FROM questions WHERE id=?", [q.id])) q.id = uid("q");
         const status = raw.status === "private" || raw.status === "draft" ? raw.status : "public";
-        storeQuestion(courseId, q, ownerId, status);
+        storeQuestion(courseId, q, ownerId, status, "course");
       }
+      standardizeCourse(courseId, pack.id);
       return get("SELECT * FROM courses WHERE id=?", [courseId])!;
     });
   } catch (e) {

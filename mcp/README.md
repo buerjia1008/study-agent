@@ -2,8 +2,9 @@
 
 - `academic.mjs`：课程、资料、作业、测评、班级、学习记录。
 - `smart-tools.mjs`：文档、思维导图、图表、记忆卡片、计算、总结和网络浏览。
+- `management.mjs`：课程与班级创建、选课审核、个人资料、批阅与成绩公布、成绩申诉、题库维护和管理员用户管理。
 
-两个服务都通过标准输入输出运行，并将请求转发到正在运行的智学服务。业务逻辑和权限检查统一由智学服务执行。
+三个服务都通过标准输入输出运行，并将请求转发到正在运行的智学服务。业务逻辑和权限检查统一由智学服务执行。
 
 ## 外部客户端连接
 
@@ -29,6 +30,14 @@
         "STUDY_MCP_URL": "http://127.0.0.1:3000",
         "STUDY_MCP_TOKEN": "<个人令牌>"
       }
+    },
+    "study-management": {
+      "command": "node",
+      "args": ["C:/path/to/baixiao_agent/mcp/management.mjs"],
+      "env": {
+        "STUDY_MCP_URL": "http://127.0.0.1:3000",
+        "STUDY_MCP_TOKEN": "<个人令牌>"
+      }
     }
   }
 }
@@ -38,6 +47,7 @@
 
 - `http://127.0.0.1:3000/api/mcp/academic`
 - `http://127.0.0.1:3000/api/mcp/smart-tools`
+- `http://127.0.0.1:3000/api/mcp/management`
 
 请求头使用 `Authorization: Bearer <个人令牌>`。
 

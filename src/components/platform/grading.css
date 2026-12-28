@@ -1,0 +1,85 @@
+.grading-scope .grading-filters,
+.grading-scope.grading-filters {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+  gap: 10px;
+  padding: 16px 20px;
+  border-bottom: 1px solid var(--border);
+}
+.grading-scope .grading-filters > * { min-width: 0; width: 100%; }
+.grading-scope .grading-advanced {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 16px;
+  padding: 12px 20px; background: var(--bg); border-bottom: 1px solid var(--border);
+}
+.grading-scope .grading-batch {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
+  padding: 12px 20px; background: var(--primary-soft);
+  border-bottom: 1px solid var(--primary-border);
+}
+.grading-scope .grading-batch > strong { margin-right: 8px; color: var(--primary); }
+.grading-scope .grading-check { width: 36px; }
+.grading-scope .grading-task-link {
+  border: 0; padding: 0; background: none; color: var(--text);
+  font: inherit; font-weight: 600; text-align: left; cursor: pointer;
+}
+.grading-scope .grading-task-link:hover { color: var(--primary); }
+.grading-scope .grading-end { justify-content: flex-end; }
+.grading-scope .grading-pagination {
+  display: flex; align-items: center; justify-content: space-between;
+  flex-wrap: wrap; gap: 10px; padding: 12px 20px;
+  border-top: 1px solid var(--border);
+}
+.grading-scope .grading-pagination .pagination { margin: 0; }
+.grading-scope .grading-score { width: 88px; }
+.grading-scope .grading-question { display: flex; flex-direction: column; gap: 12px; }
+.grading-scope .grading-item-controls {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 12px;
+  padding: 12px; background: var(--bg); border-radius: 8px;
+}
+.grading-scope .grading-total {
+  display: flex; align-items: center; justify-content: space-between; gap: 16px;
+  padding: 16px; border-radius: var(--radius, 12px);
+  background: var(--primary-soft); border: 1px solid var(--primary-border);
+}
+.grading-scope .grading-error { color: #b91c1c; background: #fef2f2; }
+.grading-scope .grading-history { padding: 16px 20px; }
+.grading-scope .appeal-card {
+  display: flex; flex-direction: column; gap: 10px;
+  padding: 16px; border: 1px solid var(--border); border-radius: 10px;
+  background: var(--surface);
+}
+.grading-scope .grading-pre { white-space: pre-wrap; margin: 0; overflow-wrap: anywhere; }
+.grading-scope .question-score { margin-top: 10px; font-weight: 600; color: var(--primary); }
+.grading-scope .grading-distribution { display: flex; flex-direction: column; gap: 10px; }
+.grading-scope .grading-bar-row { display: grid; grid-template-columns: 72px 1fr 40px; align-items: center; gap: 12px; font-size: 13px; }
+.grading-scope .grading-bar { height: 10px; background: var(--bg); border-radius: 999px; overflow: hidden; }
+.grading-scope .grading-bar > span { display: block; height: 100%; background: var(--primary); border-radius: inherit; }
+.grading-scope .grading-summary {
+  display: flex; flex-wrap: wrap; gap: 8px 24px;
+  margin-top: 18px; padding-top: 14px; border-top: 1px solid var(--border);
+}
+.grading-scope .grading-tags { display: flex; flex-wrap: wrap; gap: 6px; }
+.grading-scope .bank-select { display: flex; align-items: center; gap: 8px; }
+.grading-scope .bank-usage { margin-top: 8px; }
+.grading-scope .grading-more { position: relative; }
+.grading-scope .grading-more > summary { list-style: none; cursor: pointer; }
+.grading-scope .grading-more > summary::-webkit-details-marker { display: none; }
+.grading-scope .grading-menu {
+  position: absolute; right: 0; top: calc(100% + 6px); z-index: 30;
+  min-width: 180px; padding: 6px; background: var(--surface);
+  border: 1px solid var(--border); border-radius: 10px;
+  box-shadow: 0 10px 30px rgba(15, 23, 42, .12);
+  display: flex; flex-direction: column;
+}
+.grading-scope .grading-menu button {
+  display: flex; align-items: center; gap: 8px; width: 100%;
+  border: 0; background: transparent; padding: 9px 10px;
+  border-radius: 6px; color: var(--text); text-align: left;
+  cursor: pointer; white-space: nowrap; font: inherit;
+}
+.grading-scope .grading-menu button:hover { background: var(--bg); }
+@media (max-width: 720px) {
+  .grading-scope .grading-filters { grid-template-columns: 1fr 1fr; padding: 12px; }
+  .grading-scope .grading-total { flex-direction: column; align-items: flex-start; }
+  .grading-scope .grading-advanced { padding: 12px; }
+}

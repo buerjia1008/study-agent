@@ -24,7 +24,8 @@ flowchart TD
 | `src/lib/agent/` | 智能体循环、任务卡片、MCP 客户端、浏览器和文档生成 |
 | `src/components/platform/` | 传统学习与教学页面 |
 | `src/components/agent/` | 对话、执行时间线、任务卡片和右侧面板 |
-| `mcp/` | 学术平台和智能工具两个 MCP 服务 |
+| `mcp/` | 学术平台、智能工具和教学管理三个 MCP 服务 |
+| `skills/` | 按学生、教师和管理员角色划分的业务流程说明 |
 | `desktop/` | 桌面启动器 |
 
 ## 一轮对话的执行过程

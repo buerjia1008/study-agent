@@ -2,35 +2,70 @@ import { all, fail, get, insert, now, parse, run, tx, uid, update, type Row } fr
 import { classAccess, classStudents, courseManage, logActivity, notify, type User } from "../core/access";
 import { completeJSON } from "../core/llm";
 import { attachmentMetas, readUnits, validateAttachments } from "./files";
-import { gradeAll, hideQuestions, prepareQuestions, recordResults, type Question } from "./questions";
+import { gradeAll, hideQuestion, hideQuestions, isLocked, lockedQuestions, prepareQuestions, sameQuestions, validateKnowledge, type Question } from "./questions";
 import {
-  avg, bool, canSeeTask, courseIds, courseName, date, ids, J, marks, must, normalizeAnswers,
+  finalScore, gradeState, history, initialGrading, notStarted, readGrading,
+  resultsOf, cleanupTaskGrading,
+} from "./grading-core";
+import {
+  avg, bool, canSeeTask, courseIds, courseName, date, directCourseStudents, ids, J, marks, must, normalizeAnswers,
   num, ok, overdue, requireTask, round, setTaskClasses, targets, taskClassIds, taskStudents,
   text, uniq, visibleTaskClasses, type Handlers,
 } from "./util";
 
 function studentClassName(homeworkId: string, userId: string): string {
-  return (
-    get(
-      `SELECT c.name FROM classes c JOIN homework_classes hc ON hc.class_id=c.id
-       JOIN class_members m ON m.class_id=c.id
-       WHERE hc.homework_id=? AND m.user_id=? AND m.status='active' LIMIT 1`,
-      [homeworkId, userId],
-    )?.name || ""
-  );
+  const name = get(
+    `SELECT c.name FROM classes c JOIN homework_classes hc ON hc.class_id=c.id
+     JOIN class_members m ON m.class_id=c.id
+     WHERE hc.homework_id=? AND m.user_id=? AND m.status='active' LIMIT 1`,
+    [homeworkId, userId],
+  )?.name;
+  if (name) return name;
+  return get(
+    `SELECT COALESCE(c.name,'课程直属学生') AS name FROM homework h
+     JOIN course_members cm ON cm.course_id=h.course_id AND cm.user_id=? AND cm.role='student' AND cm.status='approved'
+     LEFT JOIN classes c ON c.id=cm.class_id WHERE h.id=?`,
+    [userId, homeworkId],
+  )?.name || "";
 }
 
 export function submissionView(u: User, s: Row): Row {
   const user = get("SELECT real_name,student_no,username FROM users WHERE id=?", [s.user_id]) || {};
-  const { answers_json, attachments_json, ...rest } = s;
-  return {
+  const { answers_json, attachments_json, grading_json, ...rest } = s;
+  const h = must("homework", s.homework_id, "作业");
+  const state = gradeState("homework", h, s);
+  const base: Row = {
     ...rest,
     answers: parse(answers_json, {}),
     attachments: attachmentMetas(u, attachments_json),
     real_name: user.real_name || "",
     student_no: user.student_no || "",
     class_name: studentClassName(s.homework_id, s.user_id),
+    grading_status: state,
   };
+  if (u.role === "student" && state !== "released") {
+    const g = parse<Row>(grading_json, {});
+    return {
+      ...base,
+      grading_status: ["draft", "returned"].includes(s.status) ? s.status : "pending_review",
+      status: ["draft", "returned"].includes(s.status) ? s.status : "submitted",
+      score: null,
+      feedback: s.status === "returned" ? (g.return_reason ?? s.feedback ?? "") : "",
+      graded_at: null, graded_by: null, reviewed_at: null, reviewed_by: null, released_at: null,
+      results: [],
+    };
+  }
+  if (["draft"].includes(s.status)) return { ...base, results: [] };
+  const g = readGrading("homework", h, s);
+  if (u.role === "student") {
+    return {
+      ...base,
+      status: "graded",
+      feedback: g.feedback,
+      results: resultsOf(g),
+    };
+  }
+  return { ...base, grading: g, results: resultsOf(g), feedback: s.status === "returned" ? s.feedback : g.feedback };
 }
 
 export function homeworkItem(u: User, h: Row): Row {
@@ -42,6 +77,8 @@ export function homeworkItem(u: User, h: Row): Row {
     classes: visibleTaskClasses(u, "homework", h),
     attachments: attachmentMetas(u, attachments_json),
     question_count: questions.length,
+    auto_grade: h.auto_grade == null ? 1 : Number(h.auto_grade),
+    not_started: notStarted("homework", h),
     submission: null,
     stats: null,
   };
@@ -51,13 +88,15 @@ export function homeworkItem(u: User, h: Row): Row {
   } else {
     const students = taskStudents(u, "homework", h);
     const allowed = new Set(students.map((s) => s.id));
-    const subs = all("SELECT user_id,status,score FROM submissions WHERE homework_id=?", [h.id]).filter((s) => allowed.has(s.user_id));
+    const subs = all("SELECT user_id,status,score,reviewed_at,released_at FROM submissions WHERE homework_id=?", [h.id]).filter((s) => allowed.has(s.user_id));
     const submitted = subs.filter((s) => ["submitted", "graded"].includes(s.status)).length;
     const graded = subs.filter((s) => s.status === "graded");
     out.stats = {
       total: students.length,
       submitted,
       graded: graded.length,
+      reviewed: graded.filter((s) => !s.released_at).length,
+      released: graded.filter((s) => s.released_at).length,
       missing: students.length - submitted,
       returned: subs.filter((s) => s.status === "returned").length,
       pending: subs.filter((s) => s.status === "submitted").length,
@@ -80,12 +119,19 @@ function teacherRecipients(h: Row, studentId: string): string[] {
 
 function publishHomework(u: User, h: Row, classIds?: unknown): Row {
   const selected = classIds !== undefined ? targets(u, h.course_id, classIds) : targets(u, h.course_id, taskClassIds("homework", h.id));
-  if (!selected.length) return fail("请选择要发布作业的班级");
+  const direct = directCourseStudents(h.course_id);
+  if (!selected.length && !direct.some((s) => !s.class_id)) return fail("请选择要发布作业的班级");
+  if (h.start_at && h.due_at && Date.parse(h.start_at) >= Date.parse(h.due_at))
+    return fail("开始时间必须早于截止时间");
+  const audience = (classes: string[]) => uniq([
+    ...classStudents(classes).map((s) => s.id as string),
+    ...direct.filter((s) => !s.class_id || classes.includes(s.class_id)).map((s) => s.id as string),
+  ]);
   const previous = h.status === "published" ? taskClassIds("homework", h.id) : [];
-  const previousStudents = new Set(classStudents(previous).map((s) => s.id));
+  const previousStudents = new Set(h.status === "published" ? audience(previous) : []);
   setTaskClasses("homework", h.id, selected);
   update("homework", h.id, { status: "published", published_at: h.published_at || now() });
-  const recipients = classStudents(selected).map((s) => s.id).filter((id) => !previousStudents.has(id));
+  const recipients = audience(selected).filter((id) => !previousStudents.has(id));
   notify(recipients, "新作业已发布", `${courseName(h.course_id)}：${h.title}`, `/?view=homework&id=${h.id}`);
   return homeworkItem(u, must("homework", h.id));
 }
@@ -127,8 +173,19 @@ export const homeworkHandlers: Handlers = {
     const item = homeworkItem(u, h);
     if (u.role === "student") {
       const s = item.submission;
-      const reveal = s && ["submitted", "graded"].includes(s.status);
-      return { homework: item, questions: reveal ? qs : hideQuestions(qs), submission: s };
+      const reveal = Boolean(s && s.released_at && s.status === "graded");
+      if (notStarted("homework", h) && !reveal) return { homework: item, questions: [], submission: s };
+      if (reveal) {
+        const locked = lockedQuestions(u, h.course_id);
+        const visibleQuestions = qs.map((q) => isLocked(locked, q) ? hideQuestion(q) : q);
+        const hidden = new Set(qs.filter((q) => isLocked(locked, q)).map((q) => q.id));
+        const safe = hidden.size ? {
+          ...s,
+          results: (s.results || []).map((r: Row) => hidden.has(r.question_id) ? { ...r, feedback: "" } : r),
+        } : s;
+        return { homework: { ...item, submission: safe }, questions: visibleQuestions, submission: safe };
+      }
+      return { homework: item, questions: hideQuestions(qs), submission: s };
     }
     const allowed = new Set(taskStudents(u, "homework", h).map((s) => s.id));
     const submissions = all("SELECT * FROM submissions WHERE homework_id=? AND status<>'draft' ORDER BY submitted_at DESC", [h.id])
@@ -147,6 +204,9 @@ export const homeworkHandlers: Handlers = {
       const description = text(p.description ?? existing?.description ?? "", "作业说明", 30000, true);
       const maxScore = num(p.max_score, Number(existing?.max_score ?? 100), 1, 1000, "满分");
       const due = p.due_at !== undefined ? date(p.due_at, "截止时间") : existing?.due_at || null;
+      const start = p.start_at !== undefined ? date(p.start_at, "开始时间") : existing?.start_at || null;
+      if (start && due && Date.parse(start) >= Date.parse(due)) fail("开始时间必须早于截止时间");
+      const autoGrade = p.auto_grade !== undefined ? bool(p.auto_grade) : existing ? existing.auto_grade == null || Boolean(existing.auto_grade) : true;
       const existingAttachments = parse<string[]>(existing?.attachments_json, []);
       const attachments =
         p.attachment_ids !== undefined
@@ -156,10 +216,19 @@ export const homeworkHandlers: Handlers = {
       if (p.questions !== undefined || p.question_ids !== undefined)
         qs = prepareQuestions(courseId, p.questions || [], p.question_ids || []);
 
+      const previousQuestions = parse<Question[]>(existing?.questions_json, []);
+      for (const q of qs) {
+        const old = previousQuestions.find((x) => x.id === q.id);
+        if (q.kp && (!old || old.kp !== q.kp)) {
+          const bank = get("SELECT kp FROM questions WHERE id=? AND course_id=?", [q.id, courseId]);
+          if (!bank || bank.kp !== q.kp) validateKnowledge(q.kp);
+        }
+      }
       if (existing) {
         const hasSubmissions = get("SELECT id FROM submissions WHERE homework_id=? LIMIT 1", [existing.id]);
-        if (hasSubmissions && J(qs) !== J(parse(existing.questions_json, [])))
-          fail("已有学生开始作答，不能修改作业题目", 409);
+        if (hasSubmissions && sameQuestions(qs, previousQuestions)) qs = previousQuestions;
+        if (hasSubmissions && J(qs) !== J(previousQuestions))
+          fail("已有学生开始作答，不能修改作业题目；如需更正答案，请使用答案更正功能", 409);
         if (hasSubmissions && maxScore !== Number(existing.max_score))
           fail("已有学生开始作答，不能修改作业满分", 409);
       }
@@ -168,7 +237,7 @@ export const homeworkHandlers: Handlers = {
         : existing ? taskClassIds("homework", existing.id) : [];
       const id = existing?.id || uid("hw");
       const values = {
-        course_id: courseId, title, description, due_at: due, max_score: maxScore,
+        course_id: courseId, title, description, due_at: due, start_at: start, auto_grade: Number(autoGrade), max_score: maxScore,
         allow_late: p.allow_late !== undefined ? bool(p.allow_late) : existing ? Boolean(existing.allow_late) : true,
         attachments_json: J(attachments), questions_json: J(qs),
         rubric: text(p.rubric ?? existing?.rubric ?? "", "评分标准", 10000, true),
@@ -186,7 +255,13 @@ export const homeworkHandlers: Handlers = {
     tx(() => {
       const h = requireTask(u, "homework", p.id, true);
       if (h.status === "closed") fail("作业已关闭", 409);
-      return publishHomework(u, h, p.class_ids);
+      const changes: Row = {};
+      if (p.auto_grade !== undefined) changes.auto_grade = Number(bool(p.auto_grade));
+      if (p.start_at !== undefined) changes.start_at = date(p.start_at, "开始时间");
+      if (p.due_at !== undefined) changes.due_at = date(p.due_at, "截止时间");
+      if (p.allow_late !== undefined) changes.allow_late = Number(bool(p.allow_late));
+      if (Object.keys(changes).length) update("homework", h.id, changes);
+      return publishHomework(u, must("homework", h.id), p.class_ids);
     }),
   "homework.close": (u, p) => {
     const h = requireTask(u, "homework", p.id, true);
@@ -197,6 +272,7 @@ export const homeworkHandlers: Handlers = {
   "homework.delete": (u, p) =>
     tx(() => {
       const h = requireTask(u, "homework", p.id, true);
+      cleanupTaskGrading("homework", h);
       run("DELETE FROM submissions WHERE homework_id=?", [h.id]);
       run("DELETE FROM homework_classes WHERE homework_id=?", [h.id]);
       run("DELETE FROM homework WHERE id=?", [h.id]);
@@ -207,6 +283,7 @@ export const homeworkHandlers: Handlers = {
       if (u.role !== "student") return fail("只有学生可以提交作业", 403);
       const h = requireTask(u, "homework", p.id);
       if (h.status !== "published") return fail(h.status === "closed" ? "作业已关闭" : "作业尚未发布", 409);
+      if (notStarted("homework", h)) return fail("作业尚未开始", 409);
       const prev = get("SELECT * FROM submissions WHERE homework_id=? AND user_id=?", [h.id, u.id]);
       if (prev && ["submitted", "graded"].includes(prev.status))
         return fail(prev.status === "graded" ? "作业已批阅，无法再次提交" : "作业已提交，请等待教师批阅", 409);
@@ -244,51 +321,38 @@ export const homeworkHandlers: Handlers = {
       };
       if (!draft) {
         values.submitted_at = at;
-        values.score = null;
+        const grading = initialGrading("homework", h, { content, answers_json: J(answers) });
+        values.grading_json = J(grading);
+        values.score = finalScore("homework", h, grading);
+        values.feedback = "";
         values.graded_at = null;
         values.graded_by = null;
+        values.reviewed_at = null;
+        values.reviewed_by = null;
+        values.released_at = null;
       }
       const id = prev?.id || uid("sub");
       if (prev) update("submissions", id, values);
       else insert("submissions", { id, homework_id: h.id, user_id: u.id, ...values });
 
       if (!draft) {
-        recordResults(u.id, h.course_id, qs, gradeAll(qs, answers), at);
+        history(u, "homework", h, id, returned ? "resubmit" : "submit", {
+          auto_grade: h.auto_grade == null ? true : Boolean(h.auto_grade),
+          score: values.score,
+        });
         notify(teacherRecipients(h, u.id), "收到新的作业提交", `${u.real_name} 提交了《${h.title}》${values.late ? "（迟交）" : ""}`, `/?view=homework&id=${h.id}`);
         logActivity(u, "homework", `提交了作业《${h.title}》`, h.course_id);
       }
       return submissionView(u, must("submissions", id));
     }),
-  "homework.grade": (u, p) =>
-    tx(() => {
-      const { s, h } = managedSubmission(u, p.submission_id);
-      const returning = bool(p.return);
-      let score: number | null = null;
-      if (!returning || (p.score !== undefined && p.score !== null && p.score !== "")) {
-        if (p.score === undefined || p.score === null || p.score === "") return fail("请填写分数");
-        score = num(p.score, 0, 0, Number(h.max_score || 100), "分数");
-      }
-      const feedback = text(p.feedback, "评语", 20000, true);
-      if (returning && !feedback) return fail("请填写退回修改的意见");
-      update("submissions", s.id, {
-        status: returning ? "returned" : "graded",
-        score: returning ? null : score,
-        feedback,
-        graded_at: now(),
-        graded_by: u.id,
-        updated_at: now(),
-      });
-      notify(
-        [s.user_id],
-        returning ? "作业已退回修改" : "作业已批阅",
-        returning ? `《${h.title}》：${feedback}` : `《${h.title}》得分 ${score} / ${h.max_score}${feedback ? "。" + feedback : ""}`,
-        `/?view=homework&id=${h.id}`,
-      );
-      return submissionView(u, must("submissions", s.id));
-    }),
+  "homework.grade": async (u, p) => {
+    const { gradingActionHandlers } = await import("./grading-actions");
+    return gradingActionHandlers["homework.grade"](u, p);
+  },
   "homework.aiGrade": async (u, p) => {
     const { s, h } = managedSubmission(u, p.submission_id);
     const qs = parse<Question[]>(h.questions_json, []);
+    if (qs.some((q) => q.manual_only)) return fail("该作业包含仅由教师人工评分的题目，请在逐题批阅中分别处理", 409);
     const answers = parse<Record<string, string>>(s.answers_json, {});
     const attachments = parse<string[]>(s.attachments_json, [])
       .map((id) => get("SELECT * FROM files WHERE id=?", [id]))
@@ -332,15 +396,18 @@ ${attachmentText.slice(0, 18000)}
     const h = requireTask(u, "homework", p.id);
     courseManage(u, h.course_id);
     if (h.status !== "published") return fail("只能提醒已发布且未关闭的作业");
+    const selected = p.student_ids !== undefined ? new Set(ids(p.student_ids, "学生列表")) : null;
     const students = taskStudents(u, "homework", h);
     const missing = students.filter((s) => {
+      if (selected && !selected.has(s.id)) return false;
       const sub = get("SELECT status FROM submissions WHERE homework_id=? AND user_id=?", [h.id, s.id]);
       return !sub || ["draft", "returned"].includes(sub.status);
     });
+    const message = text(p.message, "提醒内容", 2000, true);
     notify(
       missing.map((s) => s.id),
       "作业提醒",
-      `请完成${courseName(h.course_id)}的作业《${h.title}》${h.due_at ? "，截止时间：" + new Date(h.due_at).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai", hour12: false }) : ""}`,
+      `请完成${courseName(h.course_id)}的作业《${h.title}》${h.due_at ? "，截止时间：" + new Date(h.due_at).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai", hour12: false }) : ""}${message ? "。" + message : ""}`,
       `/?view=homework&id=${h.id}`,
     );
     return { ok: true, count: missing.length, reminded: missing.length };

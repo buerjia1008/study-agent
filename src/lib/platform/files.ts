@@ -290,11 +290,13 @@ export const fileHandlers: Handlers = {
       if (!["course", "teacher"].includes(p.visibility)) return fail("可见范围不正确");
       changes.visibility = p.visibility;
     }
-    if (f.kind === "course" && changes.visibility !== "course") {
+    if (f.kind === "course") {
       const title = changes.title ?? f.title;
       const folder = changes.folder ?? f.folder;
-      if ((p.title !== undefined || p.folder !== undefined) && isRestrictedMaterial(title, folder))
+      if ((p.title !== undefined || p.folder !== undefined || p.visibility === "course") && isRestrictedMaterial(title, folder)) {
+        if (p.visibility === "course") return fail("该资料属于教师专用资料，不能向学生公开");
         changes.visibility = "teacher";
+      }
     }
     const keys = Object.keys(changes);
     if (keys.length) run(`UPDATE files SET ${keys.map((k) => `${k}=?`).join(",")} WHERE id=?`, [...keys.map((k) => changes[k]), f.id]);

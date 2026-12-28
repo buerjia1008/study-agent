@@ -1,7 +1,9 @@
 import { all, fail, get, insert, now, parse, run, uid, update, type Row } from "../core/db";
 import { courseManage, isStaff, type User } from "../core/access";
 import { completeJSON } from "../core/llm";
-import { courseIds, courseName, int, J, marks, num, resolveChapter, round, shuffle, similarity, str, text, tokenize, type Handlers } from "./util";
+import { ensureGradingSchema } from "./grading-schema";
+import { isValidKnowledge, normalizeKnowledge } from "./knowledge";
+import { canSeeTask, courseIds, courseName, int, J, marks, num, resolveChapter, round, shuffle, similarity, str, text, tokenize, type Handlers } from "./util";
 
 export type QType = "single" | "multi" | "judge" | "fill" | "essay";
 export type Question = {
@@ -18,6 +20,13 @@ export type Question = {
   course_id?: string;
   status?: string;
   course_name?: string;
+  tags?: string[];
+  accepted_answers?: string[];
+  manual_only?: boolean;
+  source?: string;
+  created_by?: string | null;
+  created_at?: string;
+  updated_at?: string | null;
 };
 export type Result = {
   question_id: string;
@@ -47,7 +56,7 @@ export function cleanMath(s: unknown): string {
 }
 
 export function judgeValue(v: unknown): string {
-  const s = str(v).trim().toLowerCase();
+  const s = str(v).normalize("NFKC").trim().toLowerCase();
   if (["正确", "对", "是", "true", "t", "yes", "y", "1", "√", "✓", "right", "correct", "○"].includes(s)) return "正确";
   if (["错误", "错", "否", "false", "f", "no", "n", "0", "×", "✗", "wrong", "incorrect", "x"].includes(s)) return "错误";
   return str(v).trim();
@@ -93,6 +102,55 @@ export function defaultPoints(type: QType): number {
   return type === "essay" ? 10 : type === "multi" ? 4 : 2;
 }
 
+export function normalizeTags(v: unknown): string[] {
+  let list: unknown[] = [];
+  if (Array.isArray(v)) list = v;
+  else if (typeof v === "string") {
+    const parsed = v.trim().startsWith("[") ? parse<any>(v, null) : null;
+    list = Array.isArray(parsed) ? parsed : v.split(/[,，、;；\n]/);
+  } else if (v != null) fail("标签格式不正确");
+  const out = [...new Set(list.map((x) => String(x ?? "").normalize("NFKC").trim()).filter(Boolean))];
+  if (out.length > 30) fail("每道题最多设置 30 个标签");
+  if (out.some((x) => x.length > 80)) fail("标签过长，最多 80 个字符");
+  return out;
+}
+
+export function normalizeAccepted(v: unknown): string[] {
+  let list: unknown = v;
+  if (typeof v === "string") {
+    const parsed = v.trim().startsWith("[") ? parse<any>(v, null) : null;
+    list = Array.isArray(parsed) ? parsed : v.split(/\n/);
+  }
+  if (list == null) return [];
+  if (!Array.isArray(list)) return fail("可接受答案格式不正确");
+  const out = [...new Set(list.map((x) => cleanMath(x)).filter(Boolean))];
+  if (out.length > 50) fail("可接受答案最多 50 个");
+  return out;
+}
+
+export function validateKnowledge(value: unknown): string {
+  const s = cleanMath(value).normalize("NFKC").replace(/\s+/g, " ").trim();
+  if (!s) return "";
+  const parts = s.split(/[、,，;；]/).map((x) => x.trim()).filter(Boolean);
+  for (const p of parts) {
+    const code =
+      /^@/.test(p) ||
+      /@[A-Za-z_][\w.]*\.[A-Za-z_]/.test(p) ||
+      (/^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)+(?:\(.*\))?$/.test(p) && !/^[A-Za-z]+\.js$/i.test(p)) ||
+      /^[A-Za-z_$][\w$]*_[\w$]*$/.test(p) ||
+      /^[A-Za-z_$][\w$.]*\s*\(.*\)$/.test(p) ||
+      /^(?:def|class|import|from|return|function|const|let|var)\s+[A-Za-z_$]/.test(p) ||
+      /[{}<>;=]|=>|https?:\/\//.test(p);
+    if (code) fail(`知识点“${p}”看起来是代码标识，请填写课程知识点名称`);
+  }
+  if (s.length > 300) fail("知识点过长，最多 300 个字符");
+  return parts.map((p) => {
+    const normalized = normalizeKnowledge(p);
+    if (!isValidKnowledge(normalized)) fail(`知识点“${p}”格式不正确，请填写有效的课程知识点名称`);
+    return normalized;
+  }).join("、");
+}
+
 export function normalizeQuestion(raw: Row, courseId?: string | null, opts: { keepId?: boolean } = {}): Question {
   if (!raw || typeof raw !== "object") return fail("题目格式不正确");
   const typeRaw = str(raw.type ?? raw.question_type ?? "single").trim().toLowerCase();
@@ -131,6 +189,17 @@ export function normalizeQuestion(raw: Row, courseId?: string | null, opts: { ke
   };
   const pts = raw.points ?? raw.score;
   q.points = pts != null && pts !== "" && Number.isFinite(Number(pts)) && Number(pts) > 0 ? Number(pts) : defaultPoints(type);
+  if (raw.tags !== undefined || raw.tags_json !== undefined) {
+    const tags = normalizeTags(raw.tags ?? parse(raw.tags_json, []));
+    if (tags.length) q.tags = tags;
+  }
+  if (type === "fill") {
+    const accepted = normalizeAccepted(raw.accepted_answers ?? parse(raw.accepted_answers_json, []));
+    if (accepted.length) q.accepted_answers = accepted;
+    if (!q.answer && accepted.length) q.answer = accepted[0];
+  }
+  if (raw.manual_only !== undefined && (raw.manual_only === true || raw.manual_only === 1 || raw.manual_only === "1" || raw.manual_only === "true"))
+    q.manual_only = true;
   return q;
 }
 
@@ -161,7 +230,7 @@ export function brokenQuestion(q: Question): boolean {
 }
 
 export function questionFromRow(r: Row): Question {
-  return {
+  const q: Question = {
     id: r.id,
     course_id: r.course_id,
     type: r.type,
@@ -172,22 +241,30 @@ export function questionFromRow(r: Row): Question {
     chapter: r.chapter || "",
     kp: r.kp || "",
     difficulty: Number(r.difficulty || 2),
-    points: defaultPoints(r.type),
+    points: Number(r.points) > 0 ? Number(r.points) : defaultPoints(r.type),
     status: r.status,
   };
+  const tags = parse<string[]>(r.tags_json, []);
+  if (Array.isArray(tags) && tags.length) q.tags = tags;
+  const accepted = parse<string[]>(r.accepted_answers_json, []);
+  if (r.type === "fill" && Array.isArray(accepted) && accepted.length) q.accepted_answers = accepted;
+  if (r.manual_only) q.manual_only = true;
+  return q;
 }
 
 export function hideQuestion<T extends Row>(q: T): T {
   const out: Row = { ...q };
-  delete out.answer;
-  delete out.explanation;
-  delete out.answers;
-  delete out.solution;
+  for (const k of [
+    "answer", "explanation", "answers", "solution", "accepted_answers", "accepted_answers_json",
+    "correct_answer", "correct_answers", "reference_answer", "analysis", "ai", "rubric",
+    "correct", "score", "feedback", "results", "grading", "grading_json",
+  ]) delete out[k];
   return out as T;
 }
 export const hideQuestions = (qs: Question[]) => qs.map((q) => hideQuestion(q));
 
-export function storeQuestion(courseId: string, q: Question, userId: string | null, status = "public"): Question {
+export function storeQuestion(courseId: string, q: Question, userId: string | null, status = "public", source?: string): Question {
+  ensureGradingSchema();
   insert("questions", {
     id: q.id,
     course_id: courseId,
@@ -202,8 +279,33 @@ export function storeQuestion(courseId: string, q: Question, userId: string | nu
     status,
     created_by: userId,
     created_at: now(),
+    points: q.points ?? defaultPoints(q.type),
+    tags_json: J(q.tags || []),
+    updated_at: now(),
+    accepted_answers_json: J(q.accepted_answers || []),
+    manual_only: q.manual_only ? 1 : 0,
+    source: source || q.source || "manual",
   });
   return q;
+}
+
+/** Compare question snapshots while ignoring metadata that does not affect answering. */
+export function sameQuestions(a: Question[], b: Question[]): boolean {
+  const canonical = (qs: Question[]) => qs.map((q) => ({
+    id: q.id,
+    type: q.type,
+    stem: q.stem,
+    options: q.options || {},
+    answer: q.answer || "",
+    explanation: q.explanation || "",
+    chapter: q.chapter || "",
+    kp: q.kp || "",
+    difficulty: Number(q.difficulty || 2),
+    points: Number(q.points) > 0 ? Number(q.points) : defaultPoints(q.type),
+    accepted_answers: q.accepted_answers || [],
+    manual_only: Boolean(q.manual_only),
+  }));
+  return J(canonical(a)) === J(canonical(b));
 }
 
 export function prepareQuestions(courseId: string, list: unknown, questionIds?: unknown): Question[] {
@@ -241,51 +343,112 @@ function normFill(s: string): string {
   return String(s || "")
     .normalize("NFKC")
     .toLowerCase()
+    .replace(/[\u200b-\u200d\ufeff]/g, "")
+    .replace(/[−–]/g, "-")
     .replace(/\$/g, "")
     .replace(/\\(?:left|right|,|;|!)/g, "")
     .replace(/\\(?:dfrac|tfrac)/g, "\\frac")
+    .replace(/\\frac\{([^{}]+)\}\{([^{}]+)\}/g, "$1/$2")
     .replace(/[\s`"'“”‘’]/g, "")
     .replace(/[。．.]+$/g, "");
 }
 
-function fillCorrect(expected: string, actual: string): boolean {
+function numericValue(s: string): { value: number; unit: string } | null {
+  let v = s;
+  let unit = "";
+  if (v.endsWith("%")) {
+    unit = "%";
+    v = v.slice(0, -1);
+  }
+  const n = "[+-]?(?:\\d+(?:\\.\\d*)?|\\.\\d+)(?:e[+-]?\\d+)?";
+  if (new RegExp(`^${n}$`, "i").test(v)) {
+    const value = Number(v);
+    return Number.isFinite(value) ? { value, unit } : null;
+  }
+  const frac = v.match(/^([+-]?(?:\d+(?:\.\d+)?|\.\d+))\/([+-]?(?:\d+(?:\.\d+)?|\.\d+))$/);
+  if (frac && Number(frac[2]) !== 0) {
+    const value = Number(frac[1]) / Number(frac[2]);
+    return Number.isFinite(value) ? { value, unit } : null;
+  }
+  return null;
+}
+
+function equivalent(x: string, y: string): boolean {
+  const nx = normFill(x), ny = normFill(y);
+  if (!nx || !ny) return nx === ny;
+  if (nx === ny) return true;
+  const a = numericValue(nx), b = numericValue(ny);
+  if (a && b && a.unit === b.unit) {
+    const scale = Math.max(1, Math.abs(a.value), Math.abs(b.value));
+    return Math.abs(a.value - b.value) <= 1e-10 * scale;
+  }
+  return false;
+}
+
+function fillCorrect(expected: string, actual: string, accepted: string[] = []): boolean {
   if (!actual.trim()) return false;
-  if (normFill(expected) === normFill(actual)) return true;
+  if (accepted.some((x) => equivalent(x, actual))) return true;
+  if (accepted.some((x) => /[;；]/.test(x) && fillCorrect(x, actual))) return true;
+  if (equivalent(expected, actual)) return true;
   const parts = expected.split(/[;；]/).map((x) => x.trim()).filter(Boolean);
   const given = actual.split(/[;；,，\n]/).map((x) => x.trim()).filter(Boolean);
   const one = (e: string, a: string): boolean => {
-    const alts = [e, ...e.split(/\s+或\s+|\s+or\s+/i)];
+    const alts = [e, ...e.split(/\s+或\s+|\s+or\s+|\s*\|\|?\s*/i)];
     if (e.includes("或") && !/[;；]/.test(e)) alts.push(...e.split("或"));
-    return alts.some((x) => {
-      const nx = normFill(x), na = normFill(a);
-      if (nx === na) return true;
-      if (nx && na && /^-?\d+(\.\d+)?$/.test(nx) && /^-?\d+(\.\d+)?$/.test(na)) return Number(nx) === Number(na);
-      return false;
-    });
+    return alts.some((x) => equivalent(x, a));
   };
   if (parts.length <= 1) return one(expected, actual);
   return parts.length === given.length && parts.every((p, i) => one(p, given[i]));
+}
+
+export function isObjective(q: Question): boolean {
+  if (q.manual_only) return false;
+  if (!["single", "multi", "judge", "fill"].includes(q.type)) return false;
+  return Boolean(String(q.answer || "").trim() || (q.type === "fill" && q.accepted_answers?.length));
 }
 
 export function gradeQuestion(q: Question, userAnswer: unknown): Result {
   const a = userAnswer == null ? "" : Array.isArray(userAnswer) ? userAnswer.join(",") : String(userAnswer);
   const max = Number(q.points) > 0 ? Number(q.points) : defaultPoints(q.type);
   const base = { question_id: q.id, max_score: max, user_answer: a };
+  if (q.manual_only || (q.type === "fill" && !isObjective(q)))
+    return { ...base, correct: null, score: 0, feedback: "等待教师批阅" };
   if (!a.trim()) return { ...base, correct: false, score: 0, feedback: "未作答" };
   let correct: boolean;
   switch (q.type) {
     case "single":
-    case "multi":
-      correct = choiceValue(a, q.options, q.type === "multi") === choiceValue(q.answer, q.options, q.type === "multi");
+    case "multi": {
+      const options = q.options || {};
+      const normalizeChoice = (v: string) => {
+        const c = choiceValue(v, options, q.type === "multi");
+        if (c in options || (q.type === "multi" && c.split(",").every((k) => k in options))) return c;
+        const folded = v.normalize("NFKC").trim().toLowerCase().replace(/\s+/g, " ");
+        const match = Object.entries(options).filter(([, val]) => String(val).normalize("NFKC").trim().toLowerCase().replace(/\s+/g, " ") === folded);
+        if (match.length === 1) return match[0][0];
+        if (q.type === "multi") {
+          const pieces = v.split(/[,，;；、\n]/).map((x) => x.trim()).filter(Boolean);
+          const mapped = pieces.map((piece) => {
+            const direct = choiceValue(piece, options, false);
+            if (direct in options) return direct;
+            const m = Object.entries(options).filter(([, val]) => normFill(String(val)) === normFill(piece));
+            return m.length === 1 ? m[0][0] : "";
+          });
+          if (mapped.length && mapped.every(Boolean)) return [...new Set(mapped)].sort().join(",");
+        }
+        return c;
+      };
+      correct = normalizeChoice(a) === normalizeChoice(String(q.answer || ""));
       break;
+    }
     case "judge": {
-      let v = a;
-      if ((v === "A" || v === "B") && q.options[v]) v = q.options[v];
+      let v = a.normalize("NFKC").trim();
+      const upper = v.toUpperCase();
+      if ((upper === "A" || upper === "B") && q.options?.[upper]) v = q.options[upper];
       correct = judgeValue(v) === judgeValue(q.answer);
       break;
     }
     case "fill":
-      correct = fillCorrect(q.answer, a);
+      correct = fillCorrect(String(q.answer || ""), a, q.accepted_answers || []);
       break;
     default:
       return { ...base, correct: null, score: 0, feedback: "等待教师批阅" };
@@ -341,34 +504,45 @@ export function lockedQuestions(u: User, courseId?: string): { ids: Set<string>;
   const courses = courseIds(u, courseId);
   if (!courses.length) return locked;
   const hw = all(
-    `SELECT h.* FROM homework h WHERE h.course_id IN (${marks(courses)}) AND h.status IN ('published','closed')
-     AND EXISTS(SELECT 1 FROM homework_classes hc JOIN class_members m ON m.class_id=hc.class_id
-       JOIN class_courses cc ON cc.class_id=hc.class_id AND cc.course_id=h.course_id
-       WHERE hc.homework_id=h.id AND m.user_id=? AND m.status='active')`,
-    [...courses, u.id],
-  );
+    `SELECT h.* FROM homework h WHERE h.course_id IN (${marks(courses)}) AND h.status IN ('published','closed')`,
+    courses,
+  ).filter((h) => canSeeTask(u, "homework", h));
   const add = (json: string) => {
     for (const q of parse<Question[]>(json, [])) {
       locked.ids.add(q.id);
-      locked.stems.add(q.stem.trim());
+      locked.stems.add(String(q.stem || "").trim());
     }
   };
   for (const h of hw) {
-    const s = get("SELECT status FROM submissions WHERE homework_id=? AND user_id=?", [h.id, u.id]);
-    if (!s || !["submitted", "graded"].includes(s.status)) add(h.questions_json);
+    const s = get("SELECT status,released_at FROM submissions WHERE homework_id=? AND user_id=?", [h.id, u.id]);
+    if (!s || !s.released_at || !["submitted", "graded"].includes(s.status)) add(h.questions_json);
   }
   const as = all(
-    `SELECT a.* FROM assessments a WHERE a.course_id IN (${marks(courses)}) AND a.status IN ('published','closed')
-     AND EXISTS(SELECT 1 FROM assessment_classes ac JOIN class_members m ON m.class_id=ac.class_id
-       JOIN class_courses cc ON cc.class_id=ac.class_id AND cc.course_id=a.course_id
-       WHERE ac.assessment_id=a.id AND m.user_id=? AND m.status='active')`,
-    [...courses, u.id],
-  );
+    `SELECT a.* FROM assessments a WHERE a.course_id IN (${marks(courses)}) AND a.status IN ('published','closed')`,
+    courses,
+  ).filter((a) => canSeeTask(u, "assessment", a));
   for (const a of as) {
-    const s = get("SELECT status FROM attempts WHERE assessment_id=? AND user_id=? ORDER BY started_at DESC LIMIT 1", [a.id, u.id]);
-    if (!s || s.status === "in_progress") add(a.questions_json);
+    if (isSelfAssessment(a)) continue;
+    const attempts = all("SELECT status,released_at FROM attempts WHERE assessment_id=? AND user_id=? ORDER BY started_at DESC,rowid DESC", [a.id, u.id]);
+    if (!attempts.length || attempts.some((s) => s.status === "in_progress" || !s.released_at)) add(a.questions_json);
   }
   return locked;
+}
+
+export function isSelfAssessment(a: Row): boolean {
+  if (!a?.created_by) return false;
+  const creator = get("SELECT role FROM users WHERE id=?", [a.created_by]);
+  return creator?.role === "student";
+}
+
+export function resultVisible(u: User, kind: "homework" | "assessment", task: Row, record: Row | undefined | null): boolean {
+  if (!record) return false;
+  if (kind === "assessment") {
+    if (record.status === "in_progress") return false;
+    if (isSelfAssessment(task)) return true;
+  } else if (["draft", "returned"].includes(record.status)) return false;
+  if (record.status === "returned") return false;
+  return Boolean(record.released_at);
 }
 export function isLocked(l: { ids: Set<string>; stems: Set<string> }, q: Question): boolean {
   return l.ids.has(q.id) || l.stems.has(String(q.stem || "").trim());
@@ -461,6 +635,8 @@ ${context.join("\n---\n").slice(0, 10000)}
     try {
       const q = normalizeQuestion({ ...raw, id: undefined, chapter: chapter || raw.chapter || "" }, courseId, { keepId: false });
       validateQuestion(q);
+      try { q.kp = validateKnowledge(q.kp); } catch { q.kp = ""; }
+      q.source = "ai";
       if (difficulty) q.difficulty = difficulty;
       if (!types.length || types.includes(q.type)) out.push(q);
     } catch {}
@@ -569,7 +745,7 @@ export const questionHandlers: Handlers = {
     if (p.save) {
       const status = p.status === "private" || p.status === "draft" ? p.status : "public";
       for (const q of items) {
-        storeQuestion(String(p.course_id), q, u.id, status);
+        storeQuestion(String(p.course_id), q, u.id, status, "ai");
         q.course_id = String(p.course_id);
         q.status = status;
       }

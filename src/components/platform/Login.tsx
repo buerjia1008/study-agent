@@ -8,6 +8,7 @@ import {
 import { request } from "../shared/api";
 import { Button, cx, errMsg, Field } from "../shared/ui";
 import { Brand } from "./Workbench";
+import RegisterForm from "./RegisterForm";
 
 export default function Login() {
   const [mode, setMode] = useState<"login" | "register">("login");
@@ -22,23 +23,10 @@ export default function Login() {
   async function submit(e: React.FormEvent) {
     e.preventDefault();
     setError("");
-    if (mode === "register") {
-      if (form.password.length < 6) return setError("密码至少需要 6 位");
-      if (form.password !== form.confirm) return setError("两次输入的密码不一致");
-    }
     setBusy(true);
     try {
-      const body = mode === "login"
-        ? { username: form.username.trim(), password: form.password }
-        : {
-            username: form.username.trim(),
-            password: form.password,
-            real_name: form.real_name.trim(),
-            student_no: form.student_no.trim() || undefined,
-            invite_code: form.invite_code.trim() || undefined,
-          };
-      await request(`/api/auth/${mode}`, { method: "POST", body: JSON.stringify(body) });
-      window.location.href = "/?view=dashboard";
+      const r = await request("/api/auth/login", { method: "POST", body: JSON.stringify({ username: form.username.trim(), password: form.password }) });
+      window.location.href = r.user?.status && r.user.status !== "active" ? "/?view=enrollment&tab=mine" : "/?view=dashboard";
     } catch (e) {
       setError(errMsg(e));
       setBusy(false);
@@ -89,42 +77,32 @@ export default function Login() {
 
       <div className="auth-panel">
         <div className="auth-mobile-brand"><Brand /></div>
-        <div className="auth-form-wrap">
+        <div className={cx("auth-form-wrap", mode === "register" && "mgmt-register")}>
           <div className="auth-heading">
-            <h2>{mode === "login" ? "欢迎回来" : "创建学生账号"}</h2>
-            <p>{mode === "login" ? "登录智学，继续你的教学与学习。" : "注册后即可加入班级，开始课程学习。"}</p>
+            <h2>{mode === "login" ? "欢迎回来" : "注册智学账号"}</h2>
+            <p>{mode === "login" ? "登录智学，继续你的教学与学习。" : "选择身份并提交课程申请，审核通过后即可开始学习或教学。"}</p>
           </div>
           <div className="auth-tabs" role="tablist">
             <button role="tab" aria-selected={mode === "login"} className={mode === "login" ? "active" : ""} onClick={() => { setMode("login"); setError(""); }}>登录</button>
-            <button role="tab" aria-selected={mode === "register"} className={mode === "register" ? "active" : ""} onClick={() => { setMode("register"); setError(""); }}>学生注册</button>
+            <button role="tab" aria-selected={mode === "register"} className={mode === "register" ? "active" : ""} onClick={() => { setMode("register"); setError(""); }}>师生注册</button>
           </div>
 
+          {mode === "register" ? <RegisterForm /> : (
           <form className="form-stack" method="post" onSubmit={submit}>
-            {mode === "register" && (
-              <div className="form-grid">
-                <Field label="姓名" required><input className="input" required autoComplete="name" value={form.real_name} onChange={(e) => set("real_name", e.target.value)} placeholder="真实姓名" /></Field>
-                <Field label="学号"><input className="input" value={form.student_no} onChange={(e) => set("student_no", e.target.value)} placeholder="选填" /></Field>
-              </div>
-            )}
-            <Field label="用户名" required={mode === "register"}>
-              <div className="input-icon"><UserRound size={17} /><input className="input" required autoComplete="username" value={form.username} onChange={(e) => set("username", e.target.value)} placeholder="请输入用户名" /></div>
+            <Field label="用户名">
+              <div className="input-icon"><UserRound size={17} /><input className="input" required autoComplete="username" value={form.username} onChange={(e) => set("username", e.target.value)} placeholder="请输入用户名、学号或工号" /></div>
             </Field>
-            <Field label="密码" required={mode === "register"}>
+            <Field label="密码">
               <div className="input-icon">
                 <Lock size={17} />
-                <input className="input" type={show ? "text" : "password"} required autoComplete={mode === "login" ? "current-password" : "new-password"} value={form.password} onChange={(e) => set("password", e.target.value)} placeholder={mode === "login" ? "请输入密码" : "至少 6 位密码"} />
+                <input className="input" type={show ? "text" : "password"} required autoComplete="current-password" value={form.password} onChange={(e) => set("password", e.target.value)} placeholder="请输入密码" />
                 <button type="button" className="input-action" aria-label={show ? "隐藏密码" : "显示密码"} onClick={() => setShow(!show)}>{show ? <EyeOff size={16} /> : <Eye size={16} />}</button>
               </div>
             </Field>
-            {mode === "register" && (
-              <div className="form-grid">
-                <Field label="确认密码" required><input className="input" type={show ? "text" : "password"} required autoComplete="new-password" value={form.confirm} onChange={(e) => set("confirm", e.target.value)} /></Field>
-                <Field label="班级邀请码"><input className="input" value={form.invite_code} onChange={(e) => set("invite_code", e.target.value)} placeholder="选填" /></Field>
-              </div>
-            )}
             {error && <div className="form-error" role="alert">{error}</div>}
-            <Button type="submit" className="btn-primary btn-lg full" loading={busy}>{mode === "login" ? "登录" : "注册并登录"}{!busy && <ArrowRight size={16} />}</Button>
+            <Button type="submit" className="btn-primary btn-lg full" loading={busy}>登录{!busy && <ArrowRight size={16} />}</Button>
           </form>
+          )}
 
           {mode === "login" && (
             <div className="demo-accounts">

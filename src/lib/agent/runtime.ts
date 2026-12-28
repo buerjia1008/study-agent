@@ -719,7 +719,7 @@ async function executeRun(r: RunState, input: ChatInput, courseId: string | null
   signal.throwIfAborted();
   const fallbackServers = discovered.filter((d) => d.fallback);
   if (fallbackServers.length) {
-    status(r, `${fallbackServers.map((d) => d.server === "academic" ? "学术平台" : "智能工具").join("、")} MCP 服务暂时不可用，已切换为直接执行。`);
+    status(r, `${fallbackServers.map((d) => d.server === "academic" ? "学术平台" : d.server === "management" ? "教学管理" : "智能工具").join("、")} MCP 服务暂时不可用，已切换为直接执行。`);
   }
   const available = discovered.flatMap((d) => d.tools);
   let delegations = 0;

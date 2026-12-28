@@ -729,6 +729,14 @@ export class CardCollector {
       case "list_courses":
         await this.add(l, refs("course", arr(result, "courses")), intent.course ? 55 : 15);
         break;
+      case "create_course":
+      case "update_course":
+        if (result.course?.id) await this.add(l, [{ kind: "course", id: String(result.course.id) }], 110, true);
+        break;
+      case "create_class":
+      case "update_class":
+        if (result.class?.id) await this.add(l, [{ kind: "class", id: String(result.class.id) }], 110, true);
+        break;
       case "get_course":
         if (result.course?.id) await this.add(l, [{ kind: "course", id: String(result.course.id) }], intent.course ? 90 : 35, intent.course);
         break;

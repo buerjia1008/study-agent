@@ -19,12 +19,15 @@ import {
 import { QuestionSetEditor } from "./QuestionEditor";
 import ChapterAssessments, { AssessmentFollowup, useChapterStart } from "./ChapterAssessments";
 import AgentReturn, { agentOrigin } from "./AgentReturn";
+import { CorrectionDialog, ExtendDialog, GradeBadge, GradingPanel, TaskGradingActions } from "./GradingPanel";
+import { Toggle, isOverdue } from "../shared/ui";
+import "./grading.css";
 
 const kindDescriptions: Record<string, string> = {
   pre: "课前了解已有知识基础，找到需要重点学习的内容。",
   post: "学完课程内容后检验掌握情况，巩固所学知识。",
   ability: "通过综合性题目评估分析、应用与解决问题的能力。",
-  practice: "自主选择范围进行练习，提交后立即查看解析。",
+  practice: "学生自主练习，提交后立即查看解析。",
 };
 const kindIcons: Record<string, any> = {
   pre: ClipboardCheck, post: CheckCircle2, ability: Brain, practice: Layers,
@@ -183,18 +186,25 @@ export function GenerateAssessment({
 
 function PublishAssessment({ assessment, onClose }: { assessment: any; onClose: () => void }) {
   const course = useData("courses.get", { course_id: assessment.course_id });
+  const audience = useData("tasks.audience", { course_id: assessment.course_id });
+  const direct = num(audience.data?.direct_count);
   const [ids, setIds] = useState<string[]>(arr(assessment.classes).map((c) => c.id));
   const [due, setDue] = useState(toLocalInput(assessment.due_at));
+  const [start, setStart] = useState(toLocalInput(assessment.start_at || assessmentConfig(assessment).start_at));
+  const [auto, setAuto] = useState(assessmentConfig(assessment).auto_grade !== false && assessmentConfig(assessment).auto_grade !== 0);
   const { busy, run } = useActions();
   return (
     <Modal title="发布测评" description={assessment.title} onClose={onClose} size="sm" footer={
-      <><button className="btn" onClick={onClose}>取消</button><Button className="btn-primary" loading={busy} disabled={!ids.length} onClick={async () => {
-        if (await run("assessments.publish", { id: assessment.id, class_ids: ids, due_at: fromLocalInput(due) }, "测评已发布")) onClose();
+      <><button className="btn" onClick={onClose}>取消</button><Button className="btn-primary" loading={busy} disabled={!ids.length && !direct} onClick={async () => {
+        if (await run("assessments.publish", { id: assessment.id, class_ids: ids, due_at: fromLocalInput(due), start_at: fromLocalInput(start), auto_grade: auto }, "测评已发布")) onClose();
       }}>发布测评</Button></>
     }>
       <div className="form-stack">
         <div className="field"><span className="field-label">发布班级</span><CheckList items={arr(course.data?.classes || course.data?.course?.classes)} value={ids} onChange={setIds} empty="该课程尚未分配班级。" /></div>
+        {direct > 0 && <div className="inline-note">测评将同时发布给 {direct} 名直接加入课程的学生。</div>}
+        <Field label="开始时间"><input className="input" type="datetime-local" value={start} onChange={(e) => setStart(e.target.value)} /></Field>
         <Field label="截止时间"><input className="input" type="datetime-local" value={due} onChange={(e) => setDue(e.target.value)} /></Field>
+        <Toggle checked={auto} onChange={setAuto} label="自动评阅客观题" description="所有正式测评都需要教师批阅，并由教师公布成绩。" />
       </div>
     </Modal>
   );
@@ -385,7 +395,21 @@ function useAppConfirm() {
   return { confirm };
 }
 
-function AttemptResult({
+type AttemptResultProps = {
+  assessment: any; questions: any[]; attempt: any; teacher?: boolean; onGraded?: () => void;
+};
+function AttemptResult(props: AttemptResultProps) {
+  const { assessment, attempt, teacher, onGraded } = props;
+  if (teacher && !assessment.self_practice) {
+    if (attempt.status === "in_progress") return <div className="inline-note">学生正在作答，提交后可进行批阅。</div>;
+    return <GradingPanel taskType="assessment" recordId={attempt.id} onChanged={onGraded} />;
+  }
+  if (!teacher && !assessment.self_practice && !attempt.self_practice)
+    return <GradingPanel taskType="assessment" recordId={attempt.id} />;
+  return <PracticeResult {...props} />;
+}
+
+function PracticeResult({
   assessment, questions, attempt, teacher = false, onGraded,
 }: {
   assessment: any; questions: any[]; attempt: any; teacher?: boolean; onGraded?: () => void;
@@ -410,6 +434,7 @@ function AttemptResult({
 
   return (
     <div className="col gap-lg">
+      <div className="inline-note">自主练习：提交后立即显示练习结果，不计入正式成绩。</div>
       <section className="card result-summary">
         <div className="result-score">
           <strong>{fmt(totalScore)}</strong>
@@ -450,7 +475,7 @@ function AttemptResult({
             value={answers[q.id] ?? r?.user_answer ?? ""}
             disabled
             result={r}
-            showAnswer={q.answer !== undefined || !!r}
+            showAnswer={q.answer !== undefined}
           />
           {r && <div className="question-score">得分 {fmt(r.score)} / {fmt(r.max_score)}</div>}
           {grading && (
@@ -499,6 +524,12 @@ function TeacherAssessment({ data, reload }: { data: any; reload: () => void }) 
   const courseDetail = useData(editing ? "courses.get" : null, { course_id: a.course_id });
   const [selectedAttempt, setSelectedAttempt] = useState<any>(null);
   const [attemptData, setAttemptData] = useState<any>(null);
+  const [extending, setExtending] = useState(false);
+  const [correcting, setCorrecting] = useState<string | null>(null);
+  const [start, setStart] = useState(toLocalInput(assessmentConfig(a).start_at));
+  const [auto, setAuto] = useState(assessmentConfig(a).auto_grade !== false && assessmentConfig(a).auto_grade !== 0);
+  const [rubric, setRubric] = useState<string>(assessmentConfig(a).rubric || "");
+  const [attemptFilter, setAttemptFilter] = useState("all");
   const { busy, run, remove, confirm } = useActions();
 
   useEffect(() => {
@@ -509,6 +540,9 @@ function TeacherAssessment({ data, reload }: { data: any; reload: () => void }) 
       setLimit(timeLimitOf(a));
       setDue(toLocalInput(a.due_at));
       setChapter(assessmentConfig(a).chapter || "");
+      setStart(toLocalInput(assessmentConfig(a).start_at));
+      setAuto(assessmentConfig(a).auto_grade !== false && assessmentConfig(a).auto_grade !== 0);
+      setRubric(assessmentConfig(a).rubric || "");
     }
   }, [data]); // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -531,6 +565,7 @@ function TeacherAssessment({ data, reload }: { data: any; reload: () => void }) 
       id: a.id, course_id: a.course_id, kind, title: title.trim(), questions,
       config: {
         ...assessmentConfig(a), time_limit: Number(limit) || 0,
+        start_at: fromLocalInput(start), auto_grade: auto, rubric,
         ...(chapter !== (assessmentConfig(a).chapter || "") ? { chapter, chapter_id: "" } : {}),
       },
       due_at: fromLocalInput(due),
@@ -545,18 +580,37 @@ function TeacherAssessment({ data, reload }: { data: any; reload: () => void }) 
   const avg = scored.length ? scored.reduce((s, x) => s + num(x.score), 0) / scored.length : null;
 
   return (
-    <div className="page">
+    <div className="page grading-scope">
       <PageHeader
         back={{ label: "返回测评中心", onClick: () => navigate("assessment", { kind: a.kind, course: a.course_id, ...agentOrigin(params) }) }}
         title={<span className="row wrap">{a.title}<Status value={a.status} /></span>}
         description={`${a.course_name || ""} · ${kindLabels[a.kind] || "测评"} · ${arr(data.questions).length} 道题 · ${timeLimitOf(a) ? `限时 ${timeLimitOf(a)} 分钟` : "不限时"}`}
         actions={<>
-          {!editing && <button className="btn" onClick={() => { setEditing(true); setTab("questions"); }}><Pencil size={15} />编辑测评</button>}
+          {!editing && a.status !== "closed" && <button className="btn" onClick={() => { setEditing(true); setTab("questions"); }}><Pencil size={15} />编辑测评</button>}
           {a.status === "draft" && <button className="btn btn-primary" disabled={editing} onClick={() => setPublishing(true)}><Send size={15} />发布测评</button>}
           {a.status === "published" && <Button disabled={busy} onClick={async () => {
             if (await confirm({ title: "结束测评", message: "结束后学生将无法继续参加这份测评。", confirmText: "结束测评", danger: false }))
               await run("assessments.close", { id: a.id }, "测评已结束");
           }}><Lock size={15} />结束测评</Button>}
+          <details className="grading-more">
+            <summary className="btn">更多</summary>
+            <div className="grading-menu" onClick={(e) => { const d = (e.currentTarget as HTMLElement).closest("details"); if (d) d.open = false; }}>
+              {a.status !== "draft" && <button onClick={() => setExtending(true)}><Clock size={15} />延长截止时间</button>}
+              {a.status === "published" && <button onClick={async () => {
+                const r = await run("assessments.remind", { id: a.id });
+                if (r) toast(r.count ? `已提醒 ${r.count} 名学生` : "所有学生均已提交");
+              }}><Send size={15} />提醒未提交学生</button>}
+              {a.status === "closed" && <button onClick={async () => {
+                if (a.due_at && isOverdue(a.due_at)) { setExtending(true); return; }
+                await run("tasks.reopen", { task_type: "assessment", id: a.id }, "测评已重新开放");
+              }}><RotateCcw size={15} />重新开放</button>}
+              {a.status !== "draft" && arr(data.questions).length > 0 && <button onClick={() => setCorrecting(arr(data.questions)[0].id)}><Pencil size={15} />更正答案并重新评分</button>}
+              <button onClick={async () => {
+                const r = await run("tasks.duplicate", { task_type: "assessment", id: a.id }, "已复制为新草稿");
+                if (r) navigate("assessment", { id: r.id, kind: a.kind, course: a.course_id });
+              }}><Plus size={15} />复制测评</button>
+            </div>
+          </details>
           <button className="icon-btn bordered" aria-label="删除测评" title="删除测评" onClick={async () => {
             if (await remove("assessments.delete", { id: a.id }, "删除测评", `确定删除「${a.title}」吗？相关答题记录也将被删除。`))
               navigate("assessment", { kind: a.kind, course: a.course_id, ...agentOrigin(params) });
@@ -585,8 +639,11 @@ function TeacherAssessment({ data, reload }: { data: any; reload: () => void }) 
                   {arr(courseDetail.data?.chapters).map((c) => <option key={c.id} value={c.title}>{c.title}</option>)}
                 </select>
               </Field>
+              <Field label="开始时间"><input className="input" type="datetime-local" value={start} onChange={(e) => setStart(e.target.value)} /></Field>
               <Field label="截止时间"><input className="input" type="datetime-local" value={due} onChange={(e) => setDue(e.target.value)} /></Field>
             </div>
+            <Toggle checked={auto} onChange={setAuto} label="自动评阅客观题" description="关闭后由教师手动评分，也可在学生提交后触发自动评分。" />
+            <Field label="评分标准"><textarea className="textarea" rows={2} value={rubric} onChange={(e) => setRubric(e.target.value)} placeholder="说明主观题的评分依据" /></Field>
             <QuestionSetEditor courseId={a.course_id} questions={questions} onChange={setQuestions} />
             <div className="form-footer">
               <button className="btn" onClick={() => { setEditing(false); setQuestions(arr(data.questions)); }}>取消</button>
@@ -596,7 +653,9 @@ function TeacherAssessment({ data, reload }: { data: any; reload: () => void }) 
         ) : (
           <div className="col">
             {arr(data.questions).map((q, i) => (
-              <div className="card question-card" key={q.id || i}><QuestionInput q={q} index={i} disabled showAnswer /></div>
+              <div className="card question-card" key={q.id || i}><QuestionInput q={q} index={i} disabled showAnswer />
+                {a.status !== "draft" && <div className="mt"><button className="text-btn" onClick={() => setCorrecting(q.id)}>更正答案并重新评分</button></div>}
+              </div>
             ))}
             {!arr(data.questions).length && <div className="card"><Empty title="暂无题目" action={<button className="btn btn-primary" onClick={() => setEditing(true)}>添加题目</button>} /></div>}
           </div>
@@ -606,22 +665,30 @@ function TeacherAssessment({ data, reload }: { data: any; reload: () => void }) 
       {tab === "attempts" && (
         <div className="col gap-lg">
           <div className="row wrap muted small">
-            <span>发布班级：{arr(a.classes).map((c) => c.name).join("、") || "尚未发布"}</span>
+            <span>发布班级：{arr(a.classes).map((c) => c.name).join("、") || (a.status === "draft" ? "尚未发布" : "课程直属学生")}</span>
+            <span>·</span><span>{a.auto_grade === 0 ? "教师手动评分" : "客观题自动评分"}</span>
             <span>·</span><span>已完成 {completed.length} 人</span>
             <span>·</span><span>平均分 {fmt(avg)}</span>
             {a.due_at && <><span>·</span><span>截止 {formatDate(a.due_at)}</span></>}
+          </div>
+          <div className="row between wrap">
+            <TaskGradingActions taskType="assessment" taskId={a.id} records={attempts} onChanged={reload} />
+            <select className="select select-auto" aria-label="筛选答卷状态" value={attemptFilter} onChange={(e) => setAttemptFilter(e.target.value)}>
+              <option value="all">全部状态</option><option value="pending_review">待批阅</option><option value="reviewed">已批阅，待公布</option>
+              <option value="released">已公布</option><option value="returned">已退回</option>
+            </select>
           </div>
           <div className="card">
             {attempts.length ? (
               <div className="table-wrap">
                 <table className="table">
                   <thead><tr><th>学生</th><th>开始时间</th><th>提交时间</th><th>状态</th><th>成绩</th><th /></tr></thead>
-                  <tbody>{attempts.map((at) => (
+                  <tbody>{attempts.filter((at) => attemptFilter === "all" || at.grading_status === attemptFilter).map((at) => (
                     <tr key={at.id} className="clickable" onClick={() => void openAttempt(at)}>
                       <td><div className="row"><Avatar name={at.real_name} size={30} /><strong>{at.real_name}</strong></div></td>
                       <td>{formatDate(at.started_at)}</td>
                       <td>{formatDate(at.submitted_at)}</td>
-                      <td><Status value={at.status} /></td>
+                      <td><GradeBadge state={at.grading_status || at.status} /></td>
                       <td><strong>{attemptDone(at) ? fmt(at.score) : "—"}</strong></td>
                       <td className="align-right"><button className="btn btn-sm">查看</button></td>
                     </tr>
@@ -634,6 +701,8 @@ function TeacherAssessment({ data, reload }: { data: any; reload: () => void }) 
       )}
 
       {publishing && <PublishAssessment assessment={a} onClose={() => setPublishing(false)} />}
+      {extending && <ExtendDialog taskType="assessment" task={a} onClose={() => setExtending(false)} />}
+      {correcting && <CorrectionDialog taskType="assessment" taskId={a.id} questions={arr(data.questions)} initialId={correcting} onClose={() => setCorrecting(null)} onDone={reload} />}
       {selectedAttempt && (
         <Modal title={`${selectedAttempt.real_name || "学生"}的答卷`} onClose={() => setSelectedAttempt(null)} size="xl">
           {attemptData ? (
@@ -701,9 +770,11 @@ function StudentAssessment({ data, reload }: { data: any; reload: () => void }) 
     );
   }
 
-  const done = attemptDone(current);
+  const returned = current?.status === "returned";
+  const done = attemptDone(current) && !returned;
   const inProgress = current?.status === "in_progress";
   const closed = a.status === "closed";
+  const notStarted = !!a.start_at && new Date(a.start_at).getTime() > Date.now();
   const canRetry = a.kind === "practice" || !!assessmentConfig(a).allow_retake;
 
   return (
@@ -716,7 +787,7 @@ function StudentAssessment({ data, reload }: { data: any; reload: () => void }) 
           <Button loading={!!chapterStarter.starting} onClick={() => void chapterStarter.start(a.course_id, a.kind, assessmentConfig(a).chapter_id || undefined, true)}><RotateCcw size={15} />再测一次</Button>
         ) : done && canRetry && !closed ? <Button loading={busy} onClick={start}><RotateCcw size={15} />再做一次</Button> : undefined}
       />
-      {done && <div className="bx-followup-wrap"><AssessmentFollowup assessment={a} /></div>}
+      {done && (a.self_practice || current?.released_at) && <div className="bx-followup-wrap"><AssessmentFollowup assessment={a} /></div>}
       {!done ? (
         <div className="assessment-intro-wrap">
           <div className="card assessment-intro">
@@ -730,12 +801,15 @@ function StudentAssessment({ data, reload }: { data: any; reload: () => void }) 
               <div><strong className="intro-date">{a.due_at ? formatDate(a.due_at, false) : "不限"}</strong><span>截止日期</span></div>
             </div>
             <div className="intro-notes">
+              <p><Check size={15} />{a.self_practice ? "自主练习，提交后立即查看答案和解析。" : "正式测评，教师批阅并公布后可查看成绩和解析。"}</p>
               <p><Check size={15} />作答过程中会自动保存答案。</p>
               {timeLimitOf(a) > 0 && <p><Clock size={15} />开始后计时，时间结束将自动提交。</p>}
               <p><Flag size={15} />可以标记不确定的题目，提交前再次检查。</p>
             </div>
+            {returned && <div className="inline-note"><strong>教师退回，请修改后重新提交</strong><Markdown>{current.feedback}</Markdown></div>}
             {closed ? <div className="inline-note">这份测评已结束。</div> :
-              <Button className="btn-primary btn-lg" loading={busy} onClick={start}>{inProgress ? "继续作答" : "开始作答"}<ArrowRight size={16} /></Button>}
+              notStarted ? <div className="inline-note">测评将于 {formatDate(a.start_at)} 开始。</div> :
+              <Button className="btn-primary btn-lg" loading={busy} onClick={start}>{returned ? "修改并重新提交" : inProgress ? "继续作答" : "开始作答"}<ArrowRight size={16} /></Button>}
           </div>
         </div>
       ) : (
@@ -784,11 +858,12 @@ function ManualAssessment({ kind, onClose }: { kind: string; onClose: () => void
   const [k, setK] = useState(kind);
   const [questions, setQuestions] = useState<any[]>([]);
   const [limit, setLimit] = useState(0);
+  const [auto, setAuto] = useState(true);
   const { busy, run } = useActions();
   return (
     <Modal title="手动创建测评" onClose={onClose} size="lg" footer={
       <><button className="btn" onClick={onClose}>取消</button><Button className="btn-primary" loading={busy} disabled={!cid || !title.trim() || !questions.length} onClick={async () => {
-        const r = await run("assessments.save", { course_id: cid, kind: k, title: title.trim(), questions, config: { time_limit: limit, chapter } }, "测评草稿已保存");
+        const r = await run("assessments.save", { course_id: cid, kind: k, title: title.trim(), questions, config: { time_limit: limit, chapter, auto_grade: auto } }, "测评草稿已保存");
         if (r) { onClose(); navigate("assessment", { id: r.id, kind: k, course: cid, ...agentOrigin(params) }); }
       }}>保存草稿</Button></>
     }>
@@ -805,6 +880,7 @@ function ManualAssessment({ kind, onClose }: { kind: string; onClose: () => void
             </select>
           </Field>
         </div>
+        <Toggle checked={auto} onChange={setAuto} label="自动评阅客观题" description="教师批阅后可选择公布成绩。" />
         <QuestionSetEditor courseId={cid} questions={questions} onChange={setQuestions} />
       </div>
     </Modal>
@@ -851,7 +927,7 @@ function AssessmentList() {
     <div className="page">
       <PageHeader
         title="测评中心"
-        description={staff ? "为课前、课后和综合能力评估准备测评，跟踪学生表现。" : "通过测评了解学习进展，用练习巩固薄弱环节。"}
+        description={staff ? "发布正式测评、批阅答卷并公布成绩。" : "正式测评由教师批阅并公布成绩；自主练习提交后立即显示解析。"}
         actions={<>
           {staff && <button className="btn" onClick={() => setManual(true)}><Plus size={16} />手动创建</button>}
           <button className="btn btn-primary" onClick={() => setParams({ create: 1 })}><Sparkles size={16} />{staff ? "生成测评" : "创建练习"}</button>
@@ -922,6 +998,7 @@ function AssessmentList() {
                         <strong>{a.title}</strong>
                         {assessmentConfig(a).self_chapter && <Badge tone="teal">章节自主测评</Badge>}
                         {staff ? <Status value={a.status} /> :
+                          at && !a.self_practice ? <GradeBadge state={at.grading_status || at.status} student /> :
                           at ? <Status value={at.status} label={["graded", "completed", "submitted"].includes(at.status) && !parseResults(at).some((r) => r.correct == null) ? "已完成" : undefined} /> :
                           a.status === "closed" ? <Status value="closed" /> : <Badge>未开始</Badge>}
                       </span>

@@ -946,6 +946,7 @@ export function QuestionInput({
       {showAnswer && (
         <div className="answer-explain">
           {q.answer !== undefined && <div><strong>参考答案：</strong><Markdown>{String(q.answer || "—")}</Markdown></div>}
+          {Array.isArray(q.accepted_answers) && q.accepted_answers.length > 0 && <div><strong>其他可接受答案：</strong>{q.accepted_answers.join("；")}</div>}
           {q.explanation && <div><strong>解析</strong><Markdown>{q.explanation}</Markdown></div>}
           {result?.feedback && <div><strong>评语</strong><Markdown>{result.feedback}</Markdown></div>}
         </div>

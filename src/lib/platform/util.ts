@@ -5,7 +5,9 @@ import { all, dataDir, fail, get, getDb, parse, type Row } from "../core/db";
 import {
   accessibleClasses,
   accessibleCourses,
+  canTeachClass,
   classStudents,
+  isActiveUser,
   courseAccess,
   courseManage,
   isStaff,
@@ -128,19 +130,27 @@ export function canManageCourse(u: User, id?: string | null): boolean {
   return Boolean(
     get(
       `SELECT c.id FROM courses c WHERE c.id=? AND c.archived=0 AND
-       (c.owner_id=? OR EXISTS(SELECT 1 FROM class_courses cc WHERE cc.course_id=c.id AND cc.teacher_id=?))`,
-      [id, u.id, u.id],
+       (c.owner_id=? OR EXISTS(SELECT 1 FROM class_courses cc WHERE cc.course_id=c.id AND cc.teacher_id=?)
+        OR EXISTS(SELECT 1 FROM course_members cm WHERE cm.course_id=c.id AND cm.user_id=? AND cm.role='teacher' AND cm.status='approved'))`,
+      [id, u.id, u.id, u.id],
     ),
   );
 }
 export function canReadCourse(u: User, id?: string | null): boolean {
-  if (!id) return false;
+  if (!id || !isActiveUser(u)) return false;
   if (isStaff(u)) return canManageCourse(u, id);
   return Boolean(
     get(
       `SELECT c.id FROM courses c JOIN class_courses cc ON cc.course_id=c.id
        JOIN class_members m ON m.class_id=cc.class_id
-       WHERE c.id=? AND c.archived=0 AND m.user_id=? AND m.status='active' LIMIT 1`,
+       WHERE c.id=? AND c.archived=0 AND m.user_id=? AND m.status='active'
+       AND NOT EXISTS(SELECT 1 FROM course_members x WHERE x.course_id=c.id AND x.user_id=m.user_id
+                      AND x.role='student' AND x.status<>'approved') LIMIT 1`,
+      [id, u.id],
+    ) ||
+    get(
+      `SELECT c.id FROM courses c JOIN course_members cm ON cm.course_id=c.id
+       WHERE c.id=? AND c.archived=0 AND cm.user_id=? AND cm.role='student' AND cm.status='approved' LIMIT 1`,
       [id, u.id],
     ),
   );
@@ -153,19 +163,53 @@ export function teachingClasses(u: User, courseId: string): Row[] {
       "SELECT c.* FROM classes c JOIN class_courses cc ON cc.class_id=c.id WHERE cc.course_id=? ORDER BY c.created_at,c.name",
       [courseId],
     );
-  if (u.role !== "teacher") return [];
+  if (u.role !== "teacher" || !isActiveUser(u)) return [];
   return all(
     `SELECT c.* FROM classes c JOIN class_courses cc ON cc.class_id=c.id
-     WHERE cc.course_id=? AND (cc.teacher_id=? OR (c.owner_id=? AND EXISTS(SELECT 1 FROM courses co WHERE co.id=cc.course_id AND co.owner_id=?)))
+     WHERE cc.course_id=? AND (cc.teacher_id=? OR EXISTS(SELECT 1 FROM courses co WHERE co.id=cc.course_id AND co.owner_id=?)
+       OR EXISTS(SELECT 1 FROM course_members cm WHERE cm.course_id=cc.course_id AND cm.user_id=? AND cm.role='teacher'
+                 AND cm.status='approved' AND (cm.class_id IS NULL OR cm.class_id='' OR cm.class_id=cc.class_id)))
      ORDER BY c.created_at,c.name`,
     [courseId, u.id, u.id, u.id],
   );
 }
 
+export function directCourseStudents(courseId: string): Row[] {
+  return all(
+    `SELECT u.id,u.username,u.real_name,u.student_no,u.department,cm.class_id,
+            COALESCE(c.name,'课程直属学生') AS class_name,1 AS direct
+     FROM course_members cm JOIN users u ON u.id=cm.user_id
+     LEFT JOIN classes c ON c.id=cm.class_id
+     WHERE cm.course_id=? AND cm.role='student' AND cm.status='approved' AND u.role='student'
+     ORDER BY u.student_no,u.real_name`,
+    [courseId],
+  );
+}
+
+function directTaskStudents(u: User, kind: TaskKind, task: Row): Row[] {
+  const classes = taskClassIds(kind, task.id);
+  let list = directCourseStudents(task.course_id).filter((s) => !s.class_id || classes.includes(s.class_id));
+  if (u.role === "student") return list.filter((s) => s.id === u.id);
+  if (u.role === "teacher") {
+    const c = get("SELECT owner_id FROM courses WHERE id=?", [task.course_id]);
+    const coTeacher = get(
+      `SELECT 1 AS ok FROM course_members WHERE course_id=? AND user_id=? AND role='teacher' AND status='approved'
+       AND (class_id IS NULL OR class_id='')`,
+      [task.course_id, u.id],
+    );
+    const creator = kind === "homework" ? task.teacher_id : task.created_by;
+    if (c?.owner_id !== u.id && !coTeacher && creator !== u.id) {
+      const allowed = new Set(teachingClasses(u, task.course_id).map((x) => x.id));
+      list = list.filter((s) => s.class_id && allowed.has(s.class_id));
+    }
+  }
+  return list;
+}
+
 export function targets(u: User, courseId: string, value: unknown): string[] {
   courseManage(u, courseId);
   const list = ids(value, "班级列表");
-  const allowed = new Set(teachingClasses(u, courseId).map((c) => c.id));
+  const allowed = new Set(teachingClasses(u, courseId).filter((c) => !c.archived).map((c) => c.id));
   for (const id of list) {
     if (!allowed.has(id)) fail("所选班级未开设该课程或无权向该班级发布", 403);
   }
@@ -194,7 +238,9 @@ export function studentTaskClasses(u: User, kind: TaskKind, task: Row): string[]
     `SELECT tc.class_id FROM ${t.table} tc
      JOIN class_members m ON m.class_id=tc.class_id AND m.user_id=? AND m.status='active'
      JOIN class_courses cc ON cc.class_id=tc.class_id AND cc.course_id=?
-     WHERE tc.${t.col}=?`,
+     WHERE tc.${t.col}=?
+     AND NOT EXISTS(SELECT 1 FROM course_members x WHERE x.course_id=cc.course_id AND x.user_id=m.user_id
+                    AND x.role='student' AND x.status<>'approved')`,
     [u.id, task.course_id, task.id],
   ).map((r) => r.class_id);
 }
@@ -209,9 +255,19 @@ export function visibleTaskClasses(u: User, kind: TaskKind, task: Row): Row[] {
   return all(`SELECT id,name FROM classes WHERE id IN (${marks(list)}) ORDER BY created_at,name`, list);
 }
 export function taskStudents(u: User, kind: TaskKind, task: Row): Row[] {
-  const list = classStudents(visibleTaskClasses(u, kind, task).map((c) => c.id));
+  const list = [
+    ...classStudents(visibleTaskClasses(u, kind, task).map((c) => c.id)),
+    ...directTaskStudents(u, kind, task),
+  ];
+  const excluded = new Set(
+    all(
+      `SELECT cm.user_id FROM course_members cm WHERE cm.course_id=? AND cm.role='student' AND cm.status<>'approved'
+       UNION SELECT id FROM users WHERE status='disabled'`,
+      [task.course_id],
+    ).map((r) => r.user_id),
+  );
   const seen = new Set<string>();
-  return list.filter((s) => (seen.has(s.id) ? false : (seen.add(s.id), true)));
+  return list.filter((s) => !excluded.has(s.id) && (seen.has(s.id) ? false : (seen.add(s.id), true)));
 }
 export function canSeeTask(u: User, kind: TaskKind, task: Row): boolean {
   if (!canReadCourse(u, task.course_id)) return false;
@@ -226,12 +282,17 @@ export function canSeeTask(u: User, kind: TaskKind, task: Row): boolean {
     const classes = taskClassIds(kind, task.id);
     if (!classes.length) {
       const c = get("SELECT owner_id FROM courses WHERE id=?", [task.course_id]);
-      return c?.owner_id === u.id;
+      if (c?.owner_id === u.id) return true;
+      return Boolean(get(
+        `SELECT 1 AS ok FROM course_members WHERE course_id=? AND user_id=? AND role='teacher' AND status='approved'
+         AND (class_id IS NULL OR class_id='')`,
+        [task.course_id, u.id],
+      ));
     }
     return visibleTaskClasses(u, kind, task).length > 0;
   }
   if (task.status === "draft") return false;
-  return studentTaskClasses(u, kind, task).length > 0;
+  return studentTaskClasses(u, kind, task).length > 0 || directTaskStudents(u, kind, task).length > 0;
 }
 export function requireTask(u: User, kind: TaskKind, id: unknown, manage = false): Row {
   const task = must(kind === "homework" ? "homework" : "assessments", id, kind === "homework" ? "作业" : "测评");
@@ -256,9 +317,15 @@ export function classView(u: User, c: Row): Row {
   );
   const out: Row = {
     ...c,
-    student_count: get("SELECT COUNT(*) AS n FROM class_members WHERE class_id=? AND status='active'", [c.id])!.n,
+    student_count: get(
+      "SELECT COUNT(*) AS n FROM class_members m JOIN users us ON us.id=m.user_id WHERE m.class_id=? AND m.status='active' AND us.role='student'",
+      [c.id],
+    )!.n,
     pending_count: isStaff(u)
-      ? get("SELECT COUNT(*) AS n FROM class_members WHERE class_id=? AND status='pending'", [c.id])!.n
+      ? get(
+          "SELECT COUNT(*) AS n FROM class_members m JOIN users us ON us.id=m.user_id WHERE m.class_id=? AND m.status='pending' AND us.role='student'",
+          [c.id],
+        )!.n
       : 0,
     courses,
     owner_name: userName(c.owner_id),
