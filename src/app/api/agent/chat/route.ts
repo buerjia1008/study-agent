@@ -1,13 +1,19 @@
-import { NextResponse } from "next/server";
-import { getSessionUser } from "@/lib/auth";
-import { runAgent } from "@/lib/agent/orchestrator";
+import { api, body, ndjson } from "@/lib/agent/http";
+import { resumeChat, startChat } from "@/lib/agent/runtime";
+import { internalBase } from "@/lib/agent/mcp";
+import { required } from "@/lib/core/db";
+
+export const runtime = "nodejs";
+export const dynamic = "force-dynamic";
+export const maxDuration = 300;
 
 export async function POST(req: Request) {
-  const user = await getSessionUser();
-  if (!user) return NextResponse.json({ error: "未登录" }, { status: 401 });
-  const body = (await req.json()) as { question?: string; slots?: Record<string, string> };
-  const question = body.question?.trim() || "";
-  if (!question) return NextResponse.json({ error: "请输入问题" }, { status: 400 });
-  const events = await runAgent(user, question, body.slots || {});
-  return NextResponse.json({ events });
+  return api(req, async (user) => ndjson(startChat(user, await body(req), internalBase(req))));
+}
+
+export async function GET(req: Request) {
+  return api(req, (user) => {
+    const id = required(new URL(req.url).searchParams.get("conversation_id"), "会话 ID");
+    return ndjson(resumeChat(user, id));
+  });
 }

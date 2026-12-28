@@ -1,9 +1,59 @@
 [
-  {"id": "hw-missing", "role": "student", "question": "我还有多少作业没交？", "expect_intent": "homework_status", "expect_tool": "list_homework", "expect_contains": ["没交", "未交", "作业"]},
-  {"id": "scores", "role": "student", "question": "我的测验都多少分？", "expect_intent": "score_status", "expect_tool": "list_scores", "expect_contains": ["测验", "成绩"]},
-  {"id": "rag", "role": "student", "question": "数据分析里缺失值应该怎么处理？", "expect_intent": "course_qa", "expect_tool": "search_materials", "expect_contains": ["缺失"]},
-  {"id": "practice-followup", "role": "student", "question": "给我出一套模拟题", "expect_intent": "practice_quiz", "expect_follow_up": true},
-  {"id": "practice-ready", "role": "student", "question": "给我出一套模拟题", "slots": {"course": "数据分析与可视化", "count": "3"}, "expect_intent": "practice_quiz", "expect_tool": "make_practice_quiz", "expect_contains": ["练习"]},
-  {"id": "teacher-class", "role": "teacher", "question": "看看计科2301班学生情况", "expect_intent": "class_overview", "expect_tool": "class_overview", "expect_contains": ["计科2301"]},
-  {"id": "teacher-exam-followup", "role": "teacher", "question": "帮我出一套能力测评", "expect_intent": "create_assessment", "expect_follow_up": true}
+  {
+    "id": "cross-course-homework",
+    "role": "student",
+    "question": "我现在还有哪些作业没交？请列出所有课程的。",
+    "expect_contains": ["作业"],
+    "expect_artifact": ["homework"]
+  },
+  {
+    "id": "grounded-course-answer",
+    "role": "student",
+    "question": "请根据课程资料解释概率论中的条件概率。",
+    "expect_any_tool": ["search_knowledge", "read_file"],
+    "expect_citation": true,
+    "expect_contains": ["概率"]
+  },
+  {
+    "id": "quiz-missing-parameters",
+    "role": "student",
+    "question": "帮我生成一套练习题。",
+    "expect_any_tool": ["generate_assessment"],
+    "expect_form": true,
+    "expect_artifact": ["assessment"],
+    "form": { "count": 3, "difficulty": "2" }
+  },
+  {
+    "id": "assessment-scores",
+    "role": "student",
+    "question": "查看我所有课程的测评成绩，并告诉我还有哪些测评没做。",
+    "expect_any_tool": ["list_assessments", "get_dashboard", "get_analytics"]
+  },
+  {
+    "id": "teacher-class-overview",
+    "role": "teacher",
+    "question": "列出我管理的班级，以及每个班级的学生人数。",
+    "expect_any_tool": ["list_classes", "get_class", "get_analytics"],
+    "expect_contains": ["班"]
+  },
+  {
+    "id": "teacher-publish-confirmation",
+    "role": "teacher",
+    "question": "请给管理学原理的所有授课班级发布一条公告，标题是“评测公告”，内容是“周五上课”。",
+    "expect_any_tool": ["publish_announcement"],
+    "expect_approval": true
+  },
+  {
+    "id": "mindmap",
+    "role": "student",
+    "question": "请为管理学原理中的决策过程生成一张思维导图。",
+    "expect_any_tool": ["generate_mindmap"],
+    "expect_artifact": ["mindmap"]
+  },
+  {
+    "id": "browser",
+    "role": "student",
+    "question": "请打开网页 https://example.com ，告诉我网页的主要内容。",
+    "expect_any_tool": ["open_web_page"]
+  }
 ]
