@@ -1,15 +1,17 @@
-import type { ReactNode } from "react";
+﻿import type { ReactNode } from "react";
+import "katex/dist/katex.min.css";
 import "./globals.css";
+import { FeedbackProvider } from "@/components/shared/ui";
 
 export const metadata = {
-  title: "Study Agent",
-  description: "面向学生和教师的校园学习工作智能体",
+  title: "智学 Study Agent",
+  description: "面向学生和教师的智慧教学与学习平台",
 };
 
 export default function RootLayout({ children }: { children: ReactNode }) {
   return (
     <html lang="zh-CN">
-      <body>{children}</body>
+      <body><FeedbackProvider>{children}</FeedbackProvider></body>
     </html>
   );
 }

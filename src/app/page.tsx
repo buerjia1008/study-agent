@@ -1,7 +1,5 @@
-import { redirect } from "next/navigation";
-import { getSessionUser } from "@/lib/auth";
+import Workbench from "@/components/platform/Workbench";
 
-export default async function HomePage() {
-  const user = await getSessionUser();
-  redirect(user ? "/agent" : "/login");
+export default function HomePage() {
+  return <Workbench />;
 }
