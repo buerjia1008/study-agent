@@ -12,8 +12,10 @@ import {
   Progress, relativeTime, Section, State, Stat, Status, textOf, toDate, useData,
 } from "../shared/ui";
 import { attemptDone, studentHomeworkDone, useApp } from "./context";
-import { CourseCard } from "./Courses";
-import Enrollment from "./Enrollment";
+import { lazyView } from "../shared/lazy";
+import { CourseCard } from "./CourseCard";
+
+const Enrollment = lazyView(() => import("./Enrollment").then((m) => m.default), null);
 
 const activityLabels: Record<string, string> = {
   read: "阅读资料", reading: "阅读资料", file_read: "阅读资料", files_read: "阅读资料",

@@ -4,8 +4,7 @@ import React, { memo, useMemo } from "react";
 import ReactMarkdown, { defaultUrlTransform } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import remarkMath from "remark-math";
-import rehypeKatex from "rehype-katex";
-import "katex/dist/katex.min.css";
+import { useMath } from "../shared/math";
 import { Citation, CopyButton, safeImage } from "./common";
 
 function normalizeMath(source: string): string {
@@ -39,6 +38,8 @@ type Props = {
 function MarkdownImpl({ children, citations, onCitation, onLink, className = "" }: Props) {
   const content = useMemo(() => normalizeMath(children || ""), [children]);
   const citationKey = (citations || []).map((c) => c.index).join(",");
+
+  const katex = useMath(content);
 
   const rehypePlugins = useMemo(() => {
     const valid = new Set(citationKey ? citationKey.split(",").map(Number) : []);
@@ -86,8 +87,8 @@ function MarkdownImpl({ children, citations, onCitation, onLink, className = "" 
         walk(tree);
       };
     }
-    return [rehypeKatex, citationPlugin] as any[];
-  }, [citationKey]);
+    return (katex ? [katex, citationPlugin] : [citationPlugin]) as any[];
+  }, [citationKey, katex]);
 
   const components = useMemo<any>(
     () => ({

@@ -7,7 +7,7 @@ import {
 } from "lucide-react";
 import { request } from "../shared/api";
 import { Button, cx, errMsg, Field } from "../shared/ui";
-import { Brand } from "./Workbench";
+import { Brand } from "./Brand";
 import RegisterForm from "./RegisterForm";
 
 export default function Login() {

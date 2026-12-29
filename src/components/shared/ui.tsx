@@ -5,10 +5,7 @@ import {
   type ButtonHTMLAttributes, type CSSProperties, type ReactNode,
 } from "react";
 import { createPortal } from "react-dom";
-import ReactMarkdown from "react-markdown";
-import remarkGfm from "remark-gfm";
-import remarkMath from "remark-math";
-import rehypeKatex from "rehype-katex";
+import { lazyModule, useLazy } from "./lazy";
 import {
   AlertCircle, CheckCircle2, ChevronLeft, ChevronRight, File as FileIconBase,
   FileAudio, FileImage, FileSpreadsheet, FileText, FileVideo, Inbox,
@@ -332,23 +329,19 @@ export function useDebounced<T>(value: T, delay = 300): T {
 
 /* ---------- basic components ---------- */
 
+const markdownBody = lazyModule(() => import("./MarkdownBody").then((m) => m.default));
+export const loadMarkdown = () => { markdownBody.load().catch(() => {}); };
+// Text free of any Markdown, HTML, entity or autolink syntax renders identically as one paragraph.
+const isPlain = (s: string) => !/[\n\r\t*_~`<&#\[\\$@|]|:\/\/|www\.|^(?:    |\s*(?:[-+=]|\d+[.)]))/i.test(s);
+
 export function Markdown({ children, className }: { children?: any; className?: string }) {
   const content = typeof children === "string" ? children : children == null ? "" : String(children);
+  const plain = Boolean(content.trim()) && isPlain(content);
+  const Body = useLazy(markdownBody, Boolean(content) && !plain);
   if (!content) return null;
-  const normalized = content
-    .replace(/\\\[([\s\S]*?)\\\]/g, (_, m) => `\n$$\n${m}\n$$\n`)
-    .replace(/\\\(([\s\S]*?)\\\)/g, (_, m) => `$${m}$`);
   return (
     <div className={cx("markdown", className)}>
-      <ReactMarkdown
-        remarkPlugins={[remarkGfm, remarkMath]}
-        rehypePlugins={[rehypeKatex]}
-        components={{
-          a: ({ node, ...props }) => <a {...props} target="_blank" rel="noopener noreferrer" />,
-        }}
-      >
-        {normalized}
-      </ReactMarkdown>
+      {plain ? <p>{content.trim()}</p> : Body ? <Body content={content} /> : <p style={{ whiteSpace: "pre-wrap" }}>{content}</p>}
     </div>
   );
 }

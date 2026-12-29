@@ -4,6 +4,8 @@ import {
   Component, useCallback, useEffect, useMemo, useRef, useState, type ReactNode,
 } from "react";
 import dynamic from "next/dynamic";
+import { lazyView } from "../shared/lazy";
+import { Brand } from "./Brand";
 import {
   ArrowLeft, ArrowRight, Bell, BookOpen, BookOpenCheck, Brain, CalendarDays,
   ChartNoAxesCombined, CheckCheck, ChevronDown, ChevronRight, ClipboardCheck,
@@ -17,45 +19,56 @@ import {
   type Navigate, type NavParams,
 } from "../shared/api";
 import {
-  arr, Avatar, Badge, cx, Empty, ErrorState, errMsg, FileIcon, Highlight, Loading,
+  arr, Avatar, Badge, cx, Empty, ErrorState, errMsg, FileIcon, Highlight, Loading, loadMarkdown,
   Modal, relativeTime, roleLabels, Spinner, toastError, useDebounced,
 } from "../shared/ui";
-import FilePreview from "../shared/FilePreview";
 import { AppContext, type AgentContext, type AppContextValue, type AskOptions } from "./context";
 import "./global-agent.css";
+// Styles stay global: shared class names are used across views and the cascade order matters.
+import "./management.css";
+import "./grading.css";
 import Dashboard from "./Dashboard";
-import Enrollment from "./Enrollment";
-import Grades from "./Grades";
-import { CourseCenter, CourseDetail } from "./Courses";
-import LibraryView from "./Library";
-import Classes from "./Classes";
-import Homework from "./Homework";
-import Assessments from "./Assessments";
-import { Questions, WrongQuestions } from "./Questions";
-import Analytics from "./Analytics";
-import { Notes, CalendarView } from "./Study";
-import { Announcements, Discussions } from "./Community";
-import { SettingsView, AdminUsers } from "./Settings";
+
+// Every view except the dashboard is a separate chunk, fetched on intent or before navigation.
+const Enrollment = lazyView(() => import("./Enrollment").then((m) => m.default), <Loading />);
+const Grades = lazyView(() => import("./Grades").then((m) => m.default), <Loading />);
+const CourseCenter = lazyView(() => import("./Courses").then((m) => m.CourseCenter), <Loading />);
+const CourseDetail = lazyView(() => import("./Courses").then((m) => m.CourseDetail), <Loading />);
+const LibraryView = lazyView(() => import("./Library").then((m) => m.default), <Loading />);
+const Classes = lazyView(() => import("./Classes").then((m) => m.default), <Loading />);
+const Homework = lazyView(() => import("./Homework").then((m) => m.default), <Loading />);
+const Assessments = lazyView(() => import("./Assessments").then((m) => m.default), <Loading />);
+const Questions = lazyView(() => import("./Questions").then((m) => m.Questions), <Loading />);
+const WrongQuestions = lazyView(() => import("./Questions").then((m) => m.WrongQuestions), <Loading />);
+const Analytics = lazyView(() => import("./Analytics").then((m) => m.default), <Loading />);
+const Notes = lazyView(() => import("./Study").then((m) => m.Notes), <Loading />);
+const CalendarView = lazyView(() => import("./Study").then((m) => m.CalendarView), <Loading />);
+const Announcements = lazyView(() => import("./Community").then((m) => m.Announcements), <Loading />);
+const Discussions = lazyView(() => import("./Community").then((m) => m.Discussions), <Loading />);
+const SettingsView = lazyView(() => import("./Settings").then((m) => m.SettingsView), <Loading />);
+const AdminUsers = lazyView(() => import("./Settings").then((m) => m.AdminUsers), <Loading />);
+const FilePreview = lazyView(() => import("../shared/FilePreview").then((m) => m.default), <Spinner />);
+const preloaders: Record<string, () => void> = {
+  enrollment: Enrollment.preload, grades: Grades.preload, courses: CourseCenter.preload, course: CourseDetail.preload, library: LibraryView.preload, classes: Classes.preload, homework: Homework.preload, assessment: Assessments.preload, questions: Questions.preload, wrong: WrongQuestions.preload, analytics: Analytics.preload, notes: Notes.preload, calendar: CalendarView.preload, announcements: Announcements.preload, discussions: Discussions.preload, settings: SettingsView.preload, admin: AdminUsers.preload,
+  agent: () => { import("../agent/AgentWorkspace").catch(() => {}); },
+  browser: () => { import("../agent/BrowserPanel").catch(() => {}); },
+  tools: () => { import("../agent/ToolsPanel").catch(() => {}); },
+};
+const richText = new Set(["course", "library", "homework", "assessment", "questions", "wrong", "notes", "discussions", "announcements", "grades"]);
+const prefetchView = (view: string) => {
+  preloaders[view]?.();
+  if (richText.has(view)) loadMarkdown();
+};
+/** DOM handlers that start fetching a view when the user is about to open it. */
+const intent = (view: string) => {
+  const go = () => prefetchView(view);
+  return { onPointerEnter: go, onFocus: go, onTouchStart: go };
+};
 
 const agentLoading = () => <Spinner label="正在打开学习助手" />;
 const AgentWorkspace = dynamic(() => import("../agent/AgentWorkspace"), { ssr: false, loading: agentLoading });
 const BrowserPanel = dynamic(() => import("../agent/BrowserPanel"), { ssr: false, loading: agentLoading });
 const ToolsPanel = dynamic(() => import("../agent/ToolsPanel"), { ssr: false, loading: agentLoading });
-
-export function Brand({ light = false }: { light?: boolean }) {
-  return (
-    <span className={cx("brand", light && "brand-light")}>
-      <span className="brand-mark">
-        <svg width="25" height="25" viewBox="0 0 32 32" fill="none" aria-hidden="true">
-          <path d="M5 9.5C9.5 8 13 9 16 11.5C19 9 22.5 8 27 9.5V24C22.5 22.5 19 23.2 16 25.5C13 23.2 9.5 22.5 5 24V9.5Z" stroke="currentColor" strokeWidth="2.2" strokeLinejoin="round" />
-          <path d="M16 11.5V25" stroke="currentColor" strokeWidth="2.2" />
-          <path d="M24 2.5L25.1 5.4L28 6.5L25.1 7.6L24 10.5L22.9 7.6L20 6.5L22.9 5.4L24 2.5Z" fill="currentColor" />
-        </svg>
-      </span>
-      <span className="brand-text"><strong>智学</strong><small>Study Agent</small></span>
-    </span>
-  );
-}
 
 class Boundary extends Component<{ children: ReactNode; resetKey?: string }, { error: string }> {
   state = { error: "" };
@@ -298,7 +311,9 @@ export default function Workbench() {
   }, []);
 
   useEffect(() => {
-    setRoute(readLocation());
+    const first = readLocation();
+    prefetchView(first.view); // overlaps with the session request
+    setRoute(first);
     setReady(true);
     void refreshSession();
     try {
@@ -643,6 +658,7 @@ export default function Workbench() {
                 href={hrefFor(n.view)}
                 className={cx("topnav-link", n.view === "agent" && "topnav-agent", n.views.includes(view) && "active")}
                 aria-current={n.views.includes(view) ? "page" : undefined}
+                {...intent(n.view)}
                 onClick={(e) => {
                   if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
                   e.preventDefault();
@@ -722,8 +738,8 @@ export default function Workbench() {
                     <Avatar name={user.real_name} size={42} />
                     <div><strong>{user.real_name}</strong><small>{user.username} · {roleLabels[user.role]}</small></div>
                   </div>
-                  <button onClick={() => navigate("settings")}><Settings size={16} />个人设置</button>
-                  <button onClick={() => navigate("notes")}><NotebookPen size={16} />我的笔记</button>
+                  <button {...intent("settings")} onClick={() => navigate("settings")}><Settings size={16} />个人设置</button>
+                  <button {...intent("notes")} onClick={() => navigate("notes")}><NotebookPen size={16} />我的笔记</button>
                   <button onClick={() => navigate("calendar")}><CalendarDays size={16} />{staff ? "教学日历" : "学习计划"}</button>
                   {admin && <button onClick={() => navigate("admin")}><Shield size={16} />用户管理</button>}
                   <div className="dropdown-sep" />
@@ -765,7 +781,7 @@ export default function Workbench() {
             )}
             <nav className="sidebar-nav">
               {!restricted && <div className="sidebar-group sidebar-global-agent">
-                <a className="sidebar-agent-entry" href={hrefFor("agent")} onClick={(e) => { e.preventDefault(); navigate("agent"); }}>
+                <a className="sidebar-agent-entry" {...intent("agent")} href={hrefFor("agent")} onClick={(e) => { e.preventDefault(); navigate("agent"); }}>
                   <Sparkles size={17} />
                   <span>智能助手</span>
                   <ArrowRight size={14} className="sidebar-agent-arrow" />
@@ -784,6 +800,7 @@ export default function Workbench() {
                         title={collapsed ? item.label : undefined}
                         className={cx("sidebar-link", active && "active")}
                         aria-current={active ? "page" : undefined}
+                        {...intent(item.view)}
                         onClick={(e) => {
                           if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
                           e.preventDefault();
@@ -802,7 +819,7 @@ export default function Workbench() {
                 <div className="sidebar-group sidebar-my-courses">
                   <div className="sidebar-group-title">{user.role === "admin" ? "平台课程" : staff ? "我的授课" : "正在学习"}</div>
                   {courses.slice(0, 4).map((co) => (
-                    <button key={co.id} className="sidebar-link" title={co.name} onClick={() => navigate("course", { id: co.id })}>
+                    <button key={co.id} className="sidebar-link" {...intent("course")} title={co.name} onClick={() => navigate("course", { id: co.id })}>
                       <span className="course-dot" style={{ background: co.color || "#2563eb" }} />
                       <span className="truncate">{co.name}</span>
                     </button>
@@ -811,7 +828,7 @@ export default function Workbench() {
               )}
             </nav>
             <div className="sidebar-footer">
-              <button className={cx("sidebar-link", view === "settings" && "active")} onClick={() => navigate("settings")} title="个人设置"><Settings size={17} /><span>个人设置</span></button>
+              <button className={cx("sidebar-link", view === "settings" && "active")} {...intent("settings")} onClick={() => navigate("settings")} title="个人设置"><Settings size={17} /><span>个人设置</span></button>
               <button
                 className="sidebar-link collapse-btn"
                 onClick={() => {
@@ -861,7 +878,7 @@ export default function Workbench() {
             { view: "courses", label: "课程", icon: GraduationCap },
             { view: "homework", label: "作业", icon: ClipboardList },
           ]).map((n) => (
-            <button key={n.view} className={cx((view === n.view || (n.view === "courses" && view === "course")) && "active")} onClick={() => navigate(n.view)}>
+            <button key={n.view} onTouchStart={() => prefetchView(n.view)} className={cx((view === n.view || (n.view === "courses" && view === "course")) && "active")} onClick={() => navigate(n.view)}>
               <n.icon size={19} /><span>{n.label}</span>
             </button>
           ))}
@@ -869,7 +886,7 @@ export default function Workbench() {
         </nav>
 
         {!restricted && view !== "agent" && !assistant.open && (
-          <button className="assistant-fab" onClick={() => setAssistant((a) => ({ open: true, key: a.key + 1, options: {} }))} aria-label="打开智能助手">
+          <button className="assistant-fab" {...intent("agent")} onClick={() => setAssistant((a) => ({ open: true, key: a.key + 1, options: {} }))} aria-label="打开智能助手">
             <Sparkles size={20} /><span>智能助手</span>
           </button>
         )}
