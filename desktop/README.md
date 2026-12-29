@@ -19,3 +19,11 @@ npm run desktop
 ```powershell
 npm install --save-dev electron
 ```
+- `npm run desktop -- --data D:\study-data`：指定数据目录。
+- `npm run desktop -- --no-window`：只启动服务。
+
+macOS 和 Linux 可运行 `sh start.sh`。
+
+## 便携版
+
+`npm run package` 会在 `release/` 下生成自带 Node.js 运行时的便携包。把整个文件夹拷到同一操作系统和架构的电脑上，双击 `Start.bat`（或运行 `./start.sh`）即可使用。数据保存在包内的 `data/` 目录。详见 [便携运行与迁移](../docs/PORTABILITY.md)。

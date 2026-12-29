@@ -4,6 +4,18 @@
 
 技术栈：Next.js 16、React 19、TypeScript、SQLite、Model Context Protocol（MCP）。支持浏览器和桌面窗口运行。
 
+详细内容见 [平台功能全览](docs/OVERVIEW.md) 和 [评测与压测报告](docs/BENCHMARKS.md)。
+
+## 亮点
+
+- **双入口，一份业务**：160 余个接口同时服务页面、智能助手和外部 MCP 客户端。
+- **87 个工具按需装配**：意图感知路由让输入 token 减少 45%，82 项端到端任务通过 97.6%。
+- **面向课件的 RAG**：版面清洗、得分融合和多级重排，MRR@10 从 0.682 提升到 0.735（级联重排 0.769）。
+- **并发优化**：混合压测吞吐提升到约 3 倍，P95 降低约 70%。
+- **免安装运行**：`npm run package` 生成 40 MB 的便携应用。
+
+以上数据来自本地私有课程数据和合成负载，条件与局限见评测报告。
+
 ## 功能
 
 ### 全局智能助手
@@ -59,6 +71,14 @@ macOS 或 Linux 使用 `cp .env.example .env` 创建配置文件。
 npm run desktop
 ```
 
+macOS / Linux 一键启动用 `sh start.sh`。生成免安装便携包、备份和迁移数据见 [便携运行与迁移](docs/PORTABILITY.md)：
+
+```bash
+npm run package
+npm run doctor
+npm run backup
+```
+
 生产模式：
 
 ```powershell
@@ -90,8 +110,22 @@ npm run eval
 
 `tests/` 中的测试使用独立的临时数据库。`npm run eval` 需要先启动服务，并会调用已配置的模型执行 `eval/tasks.json` 中的任务；结果保存在 `eval/last-report.json`。
 
+评测与压测在数据库副本上运行，不需要先启动服务：
+
+```bash
+npm run bench:rag:build   # 从课程资料生成检索评测集
+npm run bench:rag         # 检索消融
+npm run bench:agent       # 真实模型端到端评测，--compare 对比工具路由
+npm run bench:agent-load  # 运行时并发与容错
+npm run bench:rpc         # 接口耗时
+npm run build && npm run bench:load
+```
+
 ## 文档
 
+- [平台功能全览](docs/OVERVIEW.md)
+- [评测与压测报告](docs/BENCHMARKS.md)
+- [便携运行与迁移](docs/PORTABILITY.md)
 - [教学与管理业务流程](docs/WORKFLOWS.md)
 - [架构说明](docs/ARCHITECTURE.md)
 - [开发记录与问题处理](docs/WORKLOG.md)
