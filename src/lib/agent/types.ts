@@ -66,6 +66,7 @@ export type ToolContext = {
   form: (title: string, fields: FormField[], description?: string) => Promise<Record<string, any>>;
   approve: (title: string, description: string, details?: any) => Promise<boolean>;
   quizParams?: () => Promise<QuizParams>;
+  onUsage?: (usage: any) => void;
   rememberQuiz?: (p: QuizParams) => void;
 };
 

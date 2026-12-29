@@ -4,7 +4,7 @@ import { embed, embeddingsAvailable } from "../core/llm";
 import { fileAccess, searchableFiles } from "./file-access";
 import { hash, tokenize } from "./util";
 import {
-  cleanQuery, cleanTokens, crossEncode, crossEncoderAvailable, describePassage, listwiseRank, proximity,
+  cleanPassage, cleanQuery, cleanTokens, crossEncode, crossEncoderAvailable, describePassage, fuseCross, listwiseRank, proximity,
   type PassageInfo, type RagConfig,
 } from "./rag-rank";
 
@@ -12,6 +12,8 @@ import {
 export const RAG_DEFAULT: Required<RagConfig> = {
   legacy: false, lexical: true, dense: true, clean: true, title: 0.35, b: 0.75,
   denseWeight: 0.35, rankWeight: 0.3, rerank: "auto", margin: 0.05, rerankTop: 40,
+  // Cross-encoder fusion chosen on development queries with bge-reranker-v2-m3.
+  crossTop: 10, crossWeight: 0.4, crossNorm: "ratio", crossDoc: "title",
   coverage: 0.2, proximity: 0.1, neighbor: 0.1, quality: 0.05, diversify: true,
 };
 export const RAG_VARIANTS: Record<string, RagConfig> = {
@@ -21,6 +23,7 @@ export const RAG_VARIANTS: Record<string, RagConfig> = {
   dense: { lexical: false, rerank: "none" },
   hybrid: { rerank: "none" },
   hybrid_rerank: { rerank: "feature" },
+  cross_rerank: { rerank: "cross" },
   cascade_rerank: { rerank: "cascade" },
   llm_rerank: { rerank: "llm" },
 };
@@ -46,8 +49,9 @@ type Chunk = {
   loc: string;
   page: number;
   text: string;
-  tf: Map<string, number>;
-  len: number;
+  // Term statistics are computed lazily and carried over between index versions.
+  tf?: Map<string, number>;
+  len?: number;
   vector?: Float32Array;
   idx: number;
   pos: number;
@@ -70,7 +74,7 @@ type Index = {
   chunks: Chunk[];
   byId: Map<string, Chunk>;
   byFile: Map<string, Chunk[]>;
-  postings: Map<string, number[]>;
+  postings?: Map<string, number[]>;
   cpostings?: Map<string, number[]>;
 };
 
@@ -83,6 +87,7 @@ const g = globalThis as unknown as {
     queries: Map<string, Float32Array>;
     inflight?: Map<string, Promise<Float32Array>>;
     downUntil?: number;
+    stats?: { rebuilds: number; tokenized: number; patched: number };
   };
 };
 const state: NonNullable<typeof g.__platformRag> = (g.__platformRag ||= { queries: new Map() });
@@ -186,30 +191,24 @@ function dot(a: Float32Array, b: Float32Array): number {
 }
 
 let schemaReady = false;
+const indexVersion = () => get("SELECT value FROM platform_meta WHERE key='rag_version'")?.value || "0";
+export const indexStats = () => ({ ...(state.stats ||= { rebuilds: 0, tokenized: 0, patched: 0 }) });
+
 function loadIndex(): Index {
   if (!schemaReady) {
     ensureRagSchema();
     schemaReady = true;
   }
-  const version = get("SELECT value FROM platform_meta WHERE key='rag_version'")?.value || "0";
+  const version = indexVersion();
   if (state.index && state.index.version === version) return state.index;
 
   const old = state.index;
-  const index: Index = { version, chunks: [], byId: new Map(), byFile: new Map(), postings: new Map() };
+  (state.stats ||= { rebuilds: 0, tokenized: 0, patched: 0 }).rebuilds++;
+  const index: Index = { version, chunks: [], byId: new Map(), byFile: new Map() };
   const rows = all("SELECT id,file_id,seq,loc,page,text,embedding FROM chunks ORDER BY file_id,seq");
   for (const r of rows) {
     const prev = old?.byId.get(r.id);
-    let tf: Map<string, number>;
-    let len: number;
-    if (prev && prev.text === r.text) {
-      tf = prev.tf;
-      len = prev.len;
-    } else {
-      const tokens = tokenize(r.text);
-      tf = new Map();
-      for (const t of tokens) tf.set(t, (tf.get(t) || 0) + 1);
-      len = tokens.length;
-    }
+    const same = prev && prev.text === r.text ? prev : undefined;
     const c: Chunk = {
       id: r.id,
       file_id: r.file_id,
@@ -217,23 +216,17 @@ function loadIndex(): Index {
       loc: r.loc,
       page: r.page,
       text: r.text,
-      tf,
-      len,
+      // A new object per version: searches in flight keep the old positions.
+      tf: same?.tf, len: same?.len, ctf: same?.ctf, clen: same?.clen, info: same?.info, glossary: same?.glossary,
       vector: decodeVector(r.embedding),
       idx: index.chunks.length,
       pos: index.byFile.get(r.file_id)?.length || 0,
     };
-    const idx = index.chunks.length;
     index.chunks.push(c);
     index.byId.set(c.id, c);
     const list = index.byFile.get(c.file_id);
     if (list) list.push(c);
     else index.byFile.set(c.file_id, [c]);
-    for (const t of tf.keys()) {
-      const p = index.postings.get(t);
-      if (p) p.push(idx);
-      else index.postings.set(t, [idx]);
-    }
   }
   state.index = index;
   return index;
@@ -263,11 +256,7 @@ async function embedPending(): Promise<void> {
       const vectors = await embed(batch.map((b) => `${b.title}\n${b.text}`.slice(0, 3000)));
       if (vectors.length !== batch.length || vectors.some((v) => !Array.isArray(v) || !v.length))
         throw new Error("向量模型返回数量不正确");
-      tx(() => {
-        batch.forEach((b, i) => {
-          run("UPDATE chunks SET embedding=? WHERE id=? AND text=?", [encodeVector(vectors[i]), b.id, b.text]);
-        });
-      });
+      storeVectors(batch.map((b, i) => ({ id: b.id, text: b.text, vector: vectors[i] })));
       state.retryAfter = 0;
       await new Promise<void>((resolve) => {
         const t = setTimeout(resolve, 100);
@@ -281,6 +270,26 @@ async function embedPending(): Promise<void> {
     state.running = false;
   }
   if (state.retryAfter && state.retryAfter > Date.now()) scheduleEmbedding();
+}
+
+/** Write backfilled vectors and patch the in-memory index instead of invalidating it. */
+export function storeVectors(items: { id: string; text: string; vector: number[] }[]) {
+  const index = state.index;
+  const current = index && index.version === indexVersion();
+  const written: [string, Uint8Array][] = [];
+  tx(() => {
+    for (const it of items) {
+      const blob = encodeVector(it.vector);
+      if (run("UPDATE chunks SET embedding=? WHERE id=? AND text=?", [blob, it.id, it.text]).changes) written.push([it.id, blob]);
+    }
+  });
+  // If anything else changed since the index was built, leave it stale so the next search rebuilds.
+  if (!current) return;
+  for (const [id, blob] of written) {
+    const c = index.byId.get(id);
+    if (c) { c.vector = decodeVector(blob); state.stats!.patched++; }
+  }
+  index.version = indexVersion();
 }
 
 async function queryVector(query: string, signal?: AbortSignal): Promise<Float32Array> {
@@ -346,7 +355,8 @@ export async function searchKnowledge(
   let envMode = process.env.RERANK_MODE as RagConfig["rerank"] | undefined;
   // Slow LLM reranking is reserved for agent calls; interactive search stays on the fast path.
   if ((envMode === "llm" || envMode === "cascade") && !opts.deep) envMode = undefined;
-  const cfg = { ...RAG_DEFAULT, ...(envMode ? { rerank: envMode } : {}), ...(process.env.RAG_PIPELINE === "legacy" ? { legacy: true } : {}), ...opts.config };
+  const envNum = (k: string, name: string) => (Number(process.env[name]) >= 0 && process.env[name] ? { [k]: Number(process.env[name]) } : {});
+  const cfg = { ...RAG_DEFAULT, ...envNum("crossTop", "RERANK_TOP"), ...envNum("crossWeight", "RERANK_WEIGHT"), ...(envMode === "cross_cascade" ? { margin: 0.15 } : {}), ...(envMode ? { rerank: envMode } : {}), ...(process.env.RAG_PIPELINE === "legacy" ? { legacy: true } : {}), ...opts.config };
   if (!cfg.legacy) return searchModern(query, limit, fileMap, index, warnings, cfg, opts.signal);
   const allowed = new Set<number>();
   const allowedChunks: Chunk[] = [];
@@ -360,18 +370,19 @@ export async function searchKnowledge(
 
   const terms = [...new Set(tokenize(query))];
   const N = allowedChunks.length;
-  const avgLen = allowedChunks.reduce((n, c) => n + c.len, 0) / N || 1;
+  const postingsOf = ensureTerms(index, false);
+  const avgLen = allowedChunks.reduce((n, c) => n + c.len!, 0) / N || 1;
   const lexical = new Map<number, number>();
   for (const term of terms) {
-    const posting = index.postings.get(term);
+    const posting = postingsOf.get(term);
     if (!posting) continue;
     const docs = posting.filter((i) => allowed.has(i));
     if (!docs.length) continue;
     const idf = Math.log(1 + (N - docs.length + 0.5) / (docs.length + 0.5));
     for (const i of docs) {
       const c = index.chunks[i];
-      const tf = c.tf.get(term) || 0;
-      const score = idf * ((tf * 2.2) / (tf + 1.2 * (0.25 + (0.75 * c.len) / avgLen)));
+      const tf = c.tf!.get(term) || 0;
+      const score = idf * ((tf * 2.2) / (tf + 1.2 * (0.25 + (0.75 * c.len!) / avgLen)));
       lexical.set(i, (lexical.get(i) || 0) + score);
     }
   }
@@ -472,21 +483,27 @@ export async function searchKnowledge(
 
 type Ranked = [number, { score: number; methods: string[] }];
 
-/** Build the cleaned term statistics lazily, once per index version. */
-function ensureClean(index: Index): Map<string, number[]> {
-  if (index.cpostings) return index.cpostings;
+/** Build inverted lists for one index version, reusing the term counts of unchanged chunks. */
+function ensureTerms(index: Index, clean: boolean): Map<string, number[]> {
+  const existing = clean ? index.cpostings : index.postings;
+  if (existing) return existing;
+  const stats = (state.stats ||= { rebuilds: 0, tokenized: 0, patched: 0 });
   const postings = new Map<string, number[]>();
   for (const c of index.chunks) {
-    const tokens = cleanTokens(c.text);
-    c.ctf = counts(tokens);
-    c.clen = tokens.length;
-    for (const t of c.ctf.keys()) {
+    if (clean ? !c.ctf : !c.tf) {
+      const tokens = clean ? cleanTokens(c.text) : tokenize(c.text);
+      stats.tokenized++;
+      if (clean) { c.ctf = counts(tokens); c.clen = tokens.length; } else { c.tf = counts(tokens); c.len = tokens.length; }
+    }
+    for (const t of (clean ? c.ctf! : c.tf!).keys()) {
       const p = postings.get(t);
       if (p) p.push(c.idx);
       else postings.set(t, [c.idx]);
     }
   }
-  return (index.cpostings = postings);
+  if (clean) index.cpostings = postings;
+  else index.postings = postings;
+  return postings;
 }
 
 async function searchModern(
@@ -496,9 +513,9 @@ async function searchModern(
   const { chunks } = index;
   const total = chunks.length;
   const allowed = new Uint8Array(total);
-  const postings = cfg.clean ? ensureClean(index) : index.postings;
-  const tfOf = (c: Chunk) => (cfg.clean ? c.ctf! : c.tf);
-  const lenOf = (c: Chunk) => (cfg.clean ? c.clen! : c.len);
+  const postings = ensureTerms(index, cfg.clean);
+  const tfOf = (c: Chunk) => (cfg.clean ? c.ctf! : c.tf!);
+  const lenOf = (c: Chunk) => (cfg.clean ? c.clen! : c.len!);
 
   let N = 0, sumLen = 0, embedded = 0;
   const members: Chunk[] = [];
@@ -635,19 +652,29 @@ async function searchModern(
     order = [...reranked, ...rest];
 
     // Cascade: spend an LLM call only on ambiguous queries.
-    const ambiguous = stage === "cascade" && order.length > 1 && order[0][1] - order[1][1] < cfg.margin;
+    const cross = stage === "cross" || stage === "cross_cascade";
+    const ambiguous = (stage === "cascade" || stage === "cross_cascade") && order.length > 1 && order[0][1] - order[1][1] < cfg.margin;
     if (stage === "cross" || stage === "llm" || ambiguous) {
-      const k = Math.min(order.length, stage === "cross" ? 20 : 10);
+      const k = Math.min(order.length, cross ? Math.max(2, Math.min(50, Math.floor(cfg.crossTop))) : 10);
       const head = order.slice(0, k);
-      const docs = head.map(([i]) => `${fileMap.get(chunks[i].file_id)!.title}：${chunks[i].text}`);
+      const docs = head.map(([i]) => {
+        const c = chunks[i], title = fileMap.get(c.file_id)!.title;
+        if (!cross || cfg.crossDoc === "title") return `${title}：${c.text}`;
+        if (cfg.crossDoc === "text") return c.text;
+        const body = cleanPassage(c.text);
+        if (cfg.crossDoc === "clean") return `${title}\n${body}`;
+        // Short slides get a little of their neighbours.
+        const sib = index.byFile.get(c.file_id)!, room = Math.max(0, Math.floor((360 - body.length) / 2));
+        const before = room && sib[c.pos - 1] ? cleanPassage(sib[c.pos - 1].text.slice(-room)) + "\n" : "";
+        const after = room && sib[c.pos + 1] ? "\n" + cleanPassage(sib[c.pos + 1].text.slice(0, room)) : "";
+        return `${title}\n${before}${body}${after}`;
+      });
       try {
         let idx: number[];
-        if (stage === "cross") {
-          const sc = await crossEncode(query, docs, signal);
-          const hi = Math.max(...sc), lo = Math.min(...sc);
-          const top0 = head[0][1] || 1;
-          idx = head.map((_, j) => j).sort((a, b) =>
-            (0.7 * (sc[b] - lo) / (hi - lo || 1) + 0.3 * head[b][1] / top0) - (0.7 * (sc[a] - lo) / (hi - lo || 1) + 0.3 * head[a][1] / top0));
+        if (cross) {
+          if (!crossEncoderAvailable()) throw new Error("尚未配置重排模型");
+          const sc = fuseCross(await crossEncode(query, docs, signal), head.map((h) => h[1]), cfg.crossWeight, cfg.crossNorm);
+          idx = head.map((_, j) => j).sort((a, b) => sc[b] - sc[a]);
         } else {
           const r = await listwiseRank(query, docs, signal);
           const mix = (j: number) => { const p = r.indexOf(j); return 0.7 * (p < 0 ? k + j / k : p) + 0.3 * j; };

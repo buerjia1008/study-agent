@@ -98,7 +98,7 @@ const hiddenKeys = new Set([
   "results_json", "attachments_json", "invite_code",
 ]);
 
-export function compact(value: any, opts: { maxString?: number; maxArray?: number; depth?: number } = {}, depth = 0): any {
+export function compact(value: any, opts: { maxString?: number; maxArray?: number; depth?: number; trusted?: boolean } = {}, depth = 0): any {
   const maxString = opts.maxString ?? 1800;
   const maxArray = opts.maxArray ?? 30;
   const maxDepth = opts.depth ?? 8;
@@ -117,7 +117,9 @@ export function compact(value: any, opts: { maxString?: number; maxArray?: numbe
   }
   const out: Record<string, any> = {};
   for (const [k, v] of Object.entries(value)) {
-    if (hiddenKeys.has(k) || v === undefined) continue;
+    if (v === undefined) continue;
+    // `trusted` is set only for management tools that deliberately return a class invite code to staff.
+    if (hiddenKeys.has(k) && !(opts.trusted && k === "invite_code")) continue;
     if (k === "path") continue;
     out[k] = compact(v, opts, depth + 1);
   }

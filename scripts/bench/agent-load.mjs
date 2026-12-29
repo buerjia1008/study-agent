@@ -40,7 +40,7 @@ const srv = http.createServer(async (req, res) => {
 });
 await new Promise(r => srv.listen(0, "127.0.0.1", r));
 const url = `http://127.0.0.1:${srv.address().port}`;
-Object.assign(process.env, { LLM_API_BASE: url, LLM_MODEL: "mock", EMBEDDING_API_BASE: url, EMBEDDING_MODEL: "mock", LLM_MAX_CONCURRENCY: "24", AGENT_MAX_RUNS: "500", RERANK_MODE: "" });
+Object.assign(process.env, { LLM_API_BASE: url, LLM_MODEL: "mock", EMBEDDING_API_BASE: url, EMBEDDING_MODEL: "mock", LLM_MAX_CONCURRENCY: "24", AGENT_MAX_RUNS: "500", RERANK_MODE: "", AGENT_STRATEGY: "none" });
 
 isolate();
 const host = await startHost();

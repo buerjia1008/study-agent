@@ -9,6 +9,7 @@ import { calculate, convertUnit, statistics } from "./calculator";
 import { chartSvg, markdownToDocx, mindFromMarkdown, mindMarkdown, mindSvg, type MindNode } from "./documents";
 import { getPage, openPage, webSearchDetailed } from "./browser";
 import { clip } from "./store";
+import { prefixWithin } from "./tool-output";
 import type { Schema, ToolContext, ToolDef } from "./types";
 
 function tool(
@@ -323,7 +324,16 @@ export const smartTools: ToolDef[] = [
     ctx.emit({ type: "browser", status: "done", title: p.title, data: { page_id: p.id, url: p.url, title: p.title } });
     const offset = a.offset || 0;
     const limit = a.limit || 7000;
-    const content = p.content.slice(offset, offset + limit);
+    // Links and body share one budget, and the cursor advances only by what is returned.
+    const links: typeof p.links = [];
+    let linkSize = 0;
+    for (const l of p.links.slice(0, 30)) {
+      const s = JSON.stringify(l).length + 1;
+      if (linkSize + s > 2500) break;
+      linkSize += s;
+      links.push(l);
+    }
+    const content = prefixWithin(p.content, offset, Math.max(2000, 10800 - linkSize - p.url.length - p.title.length), limit);
     const citation = ctx.cite({
       chunk_id: `web:${p.id}`, title: p.title, loc: "网页",
       text: clip(content || p.content, 1200), url: p.url,
@@ -331,8 +341,8 @@ export const smartTools: ToolDef[] = [
     return {
       page_id: p.id, url: p.url, title: p.title, citation, content,
       total_characters: p.content.length,
-      next_offset: offset + limit < p.content.length ? offset + limit : null,
-      links: p.links.slice(0, 30),
+      next_offset: offset + content.length < p.content.length ? offset + content.length : null,
+      links,
     };
   }),
 ];

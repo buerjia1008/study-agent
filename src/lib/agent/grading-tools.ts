@@ -84,7 +84,7 @@ export const gradingTools: ToolDef[] = [
     return {
       task_type: kind,
       task: d.task,
-      record: { ...d.record, content: short(d.record.content, 4000), attachments: (d.record.attachments || []).map((f: Row) => pick(f, ["id", "title"])) },
+      record: { ...d.record, content: String(d.record.content || ""), attachments: (d.record.attachments || []).map((f: Row) => pick(f, ["id", "title"])) },
       state: d.state, status_label: labels[d.state] || d.state,
       score: d.score, feedback: d.feedback,
       questions: (d.questions || []).map((q: Row, i: number) => {
@@ -92,8 +92,8 @@ export const gradingTools: ToolDef[] = [
         return {
           number: i + 1,
           ...pick(q, ["id", "type", "options", "answer", "accepted_answers", "explanation", "points", "manual_only", "kp"]),
-          stem: short(q.stem, 800),
-          user_answer: short(d.record.answers?.[q.id] ?? item?.user_answer ?? "", 1500),
+          stem: q.stem,
+          user_answer: String(d.record.answers?.[q.id] ?? item?.user_answer ?? ""),
           ...(item ? { result: item } : {}),
         };
       }),

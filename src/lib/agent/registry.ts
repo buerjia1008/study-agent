@@ -1,5 +1,6 @@
 import { fail, readScope } from "@/lib/core/db";
 import { userById } from "@/lib/core/access";
+import { withLLMScope } from "@/lib/core/llm";
 import { academicTools } from "./academic";
 import { smartTools } from "./smart";
 import { courseManagementTools } from "./management";
@@ -53,5 +54,7 @@ export async function executeTool(ctx: ToolContext, name: string, args: any, ser
   }
   if (!canUse(t, current.role)) return fail("当前角色无权使用此工具", 403);
   const validated = validateArgs(t, args);
-  return await readScope(() => t.execute({ ...ctx, user: current }, validated));
+  // Internal MCP calls arrive over HTTP, so the scope is re-established here from the tool context.
+  return await withLLMScope({ userId: current.id, signal: ctx.signal, onUsage: ctx.onUsage },
+    () => readScope(() => t.execute({ ...ctx, user: current }, validated)));
 }

@@ -48,8 +48,8 @@ function readSkills(root: string): Skill[] {
   return out;
 }
 
-export function skillContext(role: string): string {
-  const skills = listSkills(role);
+export function skillContext(role: string, inline: string[] = []): string {
+  const skills = listSkills(role).filter((s) => !inline.includes(s.name));
   if (!skills.length) return "";
   return "当前角色可用的业务技能（处理相关任务前，先调用 load_skill 读取流程）：\n" +
     skills.map((s) => `- ${s.name}：${s.title}。${s.description}`).join("\n");

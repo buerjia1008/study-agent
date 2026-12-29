@@ -8,6 +8,7 @@ import { fileAccess, fileMeta, readUnits } from "@/lib/platform/files";
 import { searchKnowledge, pageOf } from "@/lib/platform/rag";
 import { A, B, I, MAP, N, O, S } from "./schema";
 import { clip } from "./store";
+import { prefixWithin } from "./tool-output";
 import type { FormField, QuizParams, ToolContext, ToolDef } from "./types";
 
 const course = S("课程 ID 或课程名称。仅在用户消息涉及特定课程时填写；查询类工具省略此参数即查询全部可访问课程");
@@ -134,13 +135,14 @@ export function readFilePage(ctx: ToolContext, fileId: string, start = 1, count 
   let budget = 7500;
   let next: { start: number; offset: number } | null = null;
   for (let i = start - 1; i < units.length; i++) {
-    if (out.length >= count || budget <= 0) {
+    if (out.length >= count || budget <= 200) {
       next = { start: i + 1, offset: 0 };
       break;
     }
     const u = units[i];
     const from = i === start - 1 ? Math.min(offset, u.text.length) : 0;
-    const text = u.text.slice(from, from + budget);
+    // Count encoded characters so the returned cursor matches what the model actually receives.
+    const text = prefixWithin(u.text, from, budget);
     const pg = pageOf(u.loc, i + 1);
     const citation = text.trim()
       ? ctx.cite({
@@ -154,7 +156,7 @@ export function readFilePage(ctx: ToolContext, fileId: string, start = 1, count 
         })
       : undefined;
     out.push({ unit: i + 1, loc: u.loc, page: pg, offset: from, text, citation });
-    budget -= text.length;
+    budget -= JSON.stringify(text).length + 100;
     if (from + text.length < u.text.length) {
       next = { start: i + 1, offset: from + text.length };
       break;
@@ -361,8 +363,13 @@ export const academicTools: ToolDef[] = [
 
   tool("get_homework", "阅读作业详情", "读取作业要求、题目、附件、自己的作答与反馈；教师还可查看学生提交记录。", {
     homework_id: id("作业"),
+    submission_id: S("教师查看某位学生的提交记录 ID"),
   }, ["homework_id"], async (ctx, a) => {
     const d = await rpc(ctx, "homework.get", { id: a.homework_id });
+    if (a.submission_id && d.submissions) {
+      d.submissions = d.submissions.filter((s: any) => s.id === a.submission_id);
+      if (!d.submissions.length) return fail("找不到该提交记录", 404);
+    }
     return {
       homework: {
         ...homeworkSummary(d.homework),
@@ -737,9 +744,25 @@ export const academicTools: ToolDef[] = [
     return paginate(list.map((n) => ({ ...pick(n, ["id", "title", "course_id", "course_name", "file_id", "updated_at"]), content: clip(n.content, 600) })), a.page || 1, 15);
   }),
 
-  tool("save_note", "保存笔记", "创建或更新个人学习笔记。更新时会替换原内容，请先读取原笔记。", {
-    note_id: id("笔记"), course_id: course, file_id: id("关联文件"), title: S("标题"), content: S("Markdown 内容"),
-  }, ["title", "content"], async (ctx, a) => {
+  tool("save_note", "保存笔记", "创建或更新个人学习笔记。更新时默认整体替换原内容；补充内容请用 append，局部修改请用 find 和 replace，无需重新提交全文。", {
+    note_id: id("笔记"), course_id: course, file_id: id("关联文件"), title: S("标题；更新时可省略"), content: S("Markdown 内容；append 时为要追加的内容"),
+    append: B("为 true 时把 content 追加到原笔记末尾"),
+    find: S("局部修改：原笔记中只出现一次的文字"), replace: S("局部修改：替换成的文字"),
+  }, [], async (ctx, a) => {
+    if (!a.note_id) {
+      if (!a.title || !a.content) return fail("创建笔记需要标题和内容");
+    } else {
+      const old = get("SELECT title,content FROM notes WHERE id=? AND user_id=?", [a.note_id, ctx.user.id]);
+      if (!old) return fail("笔记不存在或无权访问", 404);
+      let content: string = old.content || "";
+      if (a.find) {
+        const parts = content.split(a.find);
+        if (parts.length !== 2) return fail(parts.length < 2 ? "原笔记中没有找到要替换的文字" : "要替换的文字在原笔记中出现多次，请提供更长的片段");
+        content = parts.join(a.replace ?? "");
+      } else if (a.append) content = [content, a.content].filter(Boolean).join("\n\n");
+      else if (a.content !== undefined) content = a.content;
+      a = { ...a, title: a.title || old.title, content };
+    }
     const result = await rpc(ctx, "notes.save", {
       id: a.note_id, course_id: a.course_id ? courseOf(ctx, a.course_id) : a.note_id ? undefined : ctx.courseId || undefined,
       file_id: a.file_id, title: a.title, content: a.content,

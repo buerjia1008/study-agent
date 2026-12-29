@@ -1,10 +1,13 @@
 // End-to-end agent benchmark. Tasks and expected answers are derived from the data in the
 // local database, executed on an isolated copy through the real MCP path.
-//   npm run bench:agent -- [--compare] [--limit=N] [--only=category]
+//   npm run bench:agent -- [--compare] [--limit=N] [--only=category,...] [--suite=base|hard|all] [--repeat=N]
+//   # Interleaved A/B of context strategies (src/lib/agent/strategy.ts). The first arm is the control.
+//   npm run bench:agent -- --arms="control=none;layout=none,cache_layout" --repeat=2 [--affects=prefetch_search] [--label=exp]
 import fs from "node:fs";
 import path from "node:path";
 import { args, isolate, load, mean, pct, pool, report, rng, round, shuffle, sourceData, writeJson } from "../lib/harness.mjs";
 import { startHost } from "../lib/agent-host.mjs";
+import { bootstrapCI, paired, wilson } from "../lib/stats.mjs";
 
 const dir = path.join(sourceData, "eval");
 if (args.compare) {
@@ -47,6 +50,8 @@ const anyTool = (...t) => r => t.some(x => r.tools.includes(x));
 const courses = access.accessibleCourses(S).slice(0, 3);
 const ragFile = path.join(dir, "rag-eval.json");
 const ragItems = fs.existsSync(ragFile) ? JSON.parse(fs.readFileSync(ragFile, "utf8")).items.filter(i => i.split === "test" && i.style === "natural") : [];
+const suite = args.suite || "base";
+if (suite === "hard") await runSuite(await hardTasks(new Set()));
 const [c0, c1 = c0] = courses;
 const kpOf = c => db.all("SELECT title FROM knowledge_points WHERE course_id=? AND length(title) BETWEEN 3 AND 16 ORDER BY sort_order,id", [c.id]).map(k => k.title);
 const topic = (c, i = 0) => kpOf(c)[i + 1] || kpOf(c)[0] || c.name;
@@ -162,27 +167,41 @@ if (classes[0]) add("multi_turn", T, "把班里学生的名字列给我。", { b
 if (subs[0]) add("multi_turn", S, "老师对它的评语是什么？", { before: `《${subs[0].title}》我得了几分？`, checks: { fact: r => String(subs[0].feedback || "").length < 4 || norm(r.answer).includes(norm(subs[0].feedback).slice(0, 6)) } });
 add("multi_turn", S, `把它画成思维导图。`, { before: `用三句话介绍${c0.name}里的“${topic(c0, 3)}”。`, tools: anyTool("generate_mindmap") });
 
-// A fresh tag keeps records written by different runs distinct.
-const runOnce = async (label, list, routing) => {
-  process.env.AGENT_TOOL_ROUTING = routing ? "on" : "off";
-  const tag = `${label}${Math.floor(Math.random() * 900 + 100)}`;
-  const slots = { u_student: 3, u_teacher: 3, u_admin: 3 };
-  const queue = [...list], rows = [];
+async function hardTasks(exclude) {
+  const { buildHardTasks } = await import("../lib/agent-hard.mjs");
+  const f = path.join(dir, "rag-holdout.json");
+  const src = fs.existsSync(f) ? JSON.parse(fs.readFileSync(f, "utf8")).items.filter(i => i.split === "test" && i.style === "natural" && !exclude.has(i.origin)) : ragItems.filter(i => !exclude.has(i.id));
+  return buildHardTasks({ db, access, dispatch, S, T, A, ragItems: src, reg: load("lib/agent/registry.ts") });
+}
+
+await runSuite(suite === "all" ? [...tasks, ...await hardTasks(new Set(courses.flatMap(c => shuffle(ragItems.filter(i => i.course_id === c.id), rng(11)).slice(0, 4).map(i => i.id))))] : tasks);
+
+// Execute (task, arm, repetition) jobs. Arms of one task are adjacent in counterbalanced order so
+// drift in gateway latency hits every arm alike; jobs sharing fixture state never overlap.
+async function runJobs(label, jobs) {
+  const slots = Object.fromEntries(jobs.map(j => [j.t.user.id, 3]));
+  const busy = new Set();
+  let streak = 0, outage = false;
+  const isOutage = r => /HTTP (4\d\d|5\d\d)|fetch failed/.test(r.error || "") && !r.usage?.model_calls || r.reason === "judge unavailable";
+  const queue = jobs.map((j, n) => ({ ...j, n, lock: j.t.lock || (j.t.reset || j.t.approve || typeof j.t.question === "function" || j.t.checks?.untouched ? j.t.id : null) })), rows = [];
   const work = async () => {
-    while (queue.length) {
-      const i = queue.findIndex(t => slots[t.user.id] > 0);
+    while (queue.length && !outage) {
+      const i = queue.findIndex(j => slots[j.t.user.id] > 0 && !(j.lock && busy.has(j.lock)));
       if (i < 0) { await new Promise(r => setTimeout(r, 200)); continue; }
-      const [t] = queue.splice(i, 1);
+      const [{ t, arm, strategy, rep, n, lock }] = queue.splice(i, 1);
+      const tag = `${arm}${Math.floor(Math.random() * 900 + 100)}${n}`;
+      if (lock) busy.add(lock);
       slots[t.user.id]--;
       t.reset?.();
       const q = typeof t.question === "function" ? t.question(tag) : t.question;
-      const pre = t.before ? await host.chat(t.user, t.before) : null;
-      const r = await host.chat(t.user, { message: q, ...(pre?.conversationId ? { conversation_id: pre.conversationId } : {}) }, { approve: !!t.approve, form: t.form || {} });
+      const pre = t.before ? await host.chat(t.user, t.before, { strategy }) : null;
+      const r = await host.chat(t.user, { message: q, ...(pre?.conversationId ? { conversation_id: pre.conversationId } : {}) }, { approve: !!t.approve, form: t.form || {}, strategy });
       slots[t.user.id]++;
       const checks = { completed: r.ok && r.answer.trim().length > 0 };
       // Simple facts may come straight from the per-turn platform snapshot, so the fact itself decides.
       if (t.tools && !(t.checks?.fact && ["platform_lookup", "teaching"].includes(t.category))) checks.tool_choice = t.tools(r);
-      for (const [k, f] of Object.entries(t.checks || {})) checks[k] = Boolean(f(r, tag));
+      for (const [k, f] of Object.entries(t.checks || {})) { try { checks[k] = Boolean(f(r, tag)); } catch { checks[k] = false; } }
+      if (lock) { if (t.id.startsWith("h_")) t.reset?.(); busy.delete(lock); }
       let reason = "";
       if (t.judge && checks.completed) {
         try {
@@ -190,25 +209,48 @@ const runOnce = async (label, list, routing) => {
           checks.judged = j.pass === true; reason = j.reason || "";
         } catch { checks.judged = false; reason = "judge unavailable"; }
       }
+      streak = isOutage({ ...r, reason }) ? streak + 1 : 0;
+      if (streak >= 6) outage = true;
       const ok = Object.values(checks).every(Boolean);
-      console.log(`${ok ? "PASS" : "FAIL"} [${label}] ${t.id} ${(r.ms / 1000).toFixed(1)}s ${r.tools.join(",")}${ok ? "" : "  ✗ " + Object.keys(checks).filter(k => !checks[k]).join(",") + " " + (r.error || reason)}`);
-      rows.push({ id: t.id, category: t.category, role: t.user.role, question: q, ok, checks, tools: r.tools, tool_errors: r.toolErrors, ms: Math.round(r.ms), ttft: Math.round(r.ttft), usage: r.usage, error: r.error, reason, answer: r.answer });
-      if (r.conversationId) await host.rt.removeConversation(t.user, r.conversationId).catch(() => {});
+      console.log(`${ok ? "PASS" : "FAIL"} [${arm}${rep ? "#" + rep : ""}] ${t.id} ${(r.ms / 1000).toFixed(1)}s ${r.tools.join(",")}${ok ? "" : "  ✗ " + Object.keys(checks).filter(k => !checks[k]).join(",") + " " + (r.error || reason)}`);
+      rows.push({ id: t.id, category: t.category, role: t.user.role, arm, rep, question: q, ok, checks, tools: r.tools, tool_errors: r.toolErrors, ms: Math.round(r.ms), ttft: Math.round(r.ttft), answer_at: Math.round(r.answerAt || r.ms), usage: r.usage, error: r.error, reason, answer: r.answer });
+      if (args.checkpoint) fs.appendFileSync(args.checkpoint, JSON.stringify(rows.at(-1)) + "\n");
+      const conv = r.conversationId || pre?.conversationId;
+      if (conv) await host.rt.removeConversation(t.user, conv).catch(() => {});
     }
   };
   await Promise.all(Array.from({ length: Number(args.concurrency || 6) }, work));
-  writeJson(path.join(dir, `agent-${label}.json`), rows.sort((a, b) => a.id.localeCompare(b.id)));
+  if (outage) {
+    console.error("模型服务连续不可用，已中止，本次结果不写入报告。");
+    process.exit(2);
+  }
+  rows.sort((a, b) => a.id.localeCompare(b.id) || a.rep - b.rep || a.arm.localeCompare(b.arm));
+  writeJson(path.join(dir, `agent-${label}.json`), rows);
+  return rows;
+}
+
+function summarize(rows) {
+  const perTask = taskMeans(rows, r => +r.ok).map(x => x[1]);
+  const prompt = rows.reduce((a, r) => a + (r.usage.prompt_tokens || 0), 0), cached = rows.reduce((a, r) => a + (r.usage.cached_tokens || 0), 0);
   const by = Object.fromEntries([...new Set(rows.map(r => r.category))].sort().map(c => { const g = rows.filter(r => r.category === c); return [c, { n: g.length, passed: g.filter(r => r.ok).length, rate: round(mean(g.map(r => +r.ok))) }]; }));
   const rate = k => { const g = rows.filter(r => k in r.checks); return g.length ? round(mean(g.map(r => +r.checks[k]))) : null; };
   const calls = rows.reduce((a, r) => a + r.tools.length, 0);
   return {
     tasks: rows.length, passed: rows.filter(r => r.ok).length, success_rate: round(mean(rows.map(r => +r.ok))),
+    // Repetitions of one task are correlated, so resample tasks instead of runs.
+    success_ci95: perTask.length < rows.length ? bootstrapCI(perTask) : wilson(rows.filter(r => r.ok).length, rows.length),
+    ...(perTask.length < rows.length ? { distinct_tasks: perTask.length, all_runs_passed_rate: round(mean(perTask.map(v => +(v === 1)))), unstable_tasks: perTask.filter(v => v > 0 && v < 1).length } : {}),
     completion_rate: rate("completed"), tool_selection_accuracy: rate("tool_choice"), judged_pass_rate: rate("judged"),
     human_in_loop_approval_rate: rate("approval"),
     tool_call_success_rate: round(1 - rows.reduce((a, r) => a + r.tool_errors, 0) / Math.max(1, calls)),
     by_category: by,
     avg_prompt_tokens: Math.round(mean(rows.map(r => r.usage.prompt_tokens || 0))),
     avg_completion_tokens: Math.round(mean(rows.map(r => r.usage.completion_tokens || 0))),
+    cache_hit_rate: round(cached / Math.max(1, prompt)),
+    avg_uncached_tokens: Math.round((prompt - cached) / Math.max(1, rows.length)),
+    avg_aux_calls: round(mean(rows.map(r => r.usage.aux_calls || 0)), 2),
+    avg_aux_tokens: Math.round(mean(rows.map(auxTokens))),
+    avg_answer_start_s: round(mean(rows.map(r => r.answer_at || r.ms)) / 1000, 2),
     avg_model_calls: round(mean(rows.map(r => r.usage.model_calls || 0)), 2),
     avg_tools_available: round(mean(rows.map(r => r.usage.tools_available || 0)), 1),
     avg_tools_exposed: round(mean(rows.map(r => r.usage.tools_exposed || 0)), 1),
@@ -216,17 +258,86 @@ const runOnce = async (label, list, routing) => {
     avg_latency_s: round(mean(rows.map(r => r.ms)) / 1000, 2), p50_latency_s: round(pct(rows.map(r => r.ms), 50) / 1000, 2), p95_latency_s: round(pct(rows.map(r => r.ms), 95) / 1000, 2),
     failures: rows.filter(r => !r.ok).map(r => ({ id: r.id, failed: Object.keys(r.checks).filter(k => !r.checks[k]) })),
   };
-};
+}
 
-let list = tasks;
-if (args.only) list = list.filter(t => t.category === args.only || t.id === args.only);
-if (args.limit) list = shuffle(list, rng(3)).slice(0, Number(args.limit));
-console.log(`共 ${list.length} 个任务`);
-const out = {};
-if (args.arm === "full") out.all_tools = await runOnce("full", list, false);
-else out.routed_tools = await runOnce("routed", list, true);
-console.log(JSON.stringify(out, null, 2));
-report(args.section || "agent", out);
-await host.close();
-db.getDb().close();
-process.exit(0);
+function auxTokens(r) { return (r.usage.aux_prompt_tokens || 0) + (r.usage.aux_completion_tokens || 0); }
+function taskMeans(rows, f) {
+  const m = new Map();
+  for (const r of rows) (m.get(r.id) || m.set(r.id, []).get(r.id)).push(f(r));
+  return [...m].sort(([a], [b]) => a.localeCompare(b)).map(([id, v]) => [id, mean(v)]);
+}
+function compareArms(ctrl, arm) {
+  const shared = new Set(arm.map(r => r.id).filter(id => ctrl.some(r => r.id === id)));
+  const metrics = {
+    success_rate: r => +r.ok,
+    latency_s: r => r.ms / 1000,
+    answer_start_s: r => (r.answer_at || r.ms) / 1000,
+    model_calls: r => r.usage.model_calls || 0,
+    prompt_tokens: r => r.usage.prompt_tokens || 0,
+    completion_tokens: r => r.usage.completion_tokens || 0,
+    uncached_tokens: r => (r.usage.prompt_tokens || 0) - (r.usage.cached_tokens || 0),
+    aux_calls: r => r.usage.aux_calls || 0,
+    aux_tokens: auxTokens,
+  };
+  const pick = rows => rows.filter(r => shared.has(r.id));
+  return Object.fromEntries(Object.entries(metrics).map(([k, f]) => {
+    const a = taskMeans(pick(ctrl), f).map(x => x[1]), b = taskMeans(pick(arm), f).map(x => x[1]);
+    const p = paired(a, b);
+    return [k, { control: round(mean(a), 3), ...p, ...(k === "success_rate" ? {} : { pct: round(100 * p.delta / (mean(a) || 1), 1) }) }];
+  }));
+}
+
+async function runSuite(all) {
+  let list = all;
+  const reps = Number(args.repeat || 1);
+  const arms = args.arms ? String(args.arms).split(";").map(s => { const [name, spec] = s.split("="); return { arm: name, strategy: spec || name }; }) : null;
+  if (args.only) { const w = String(args.only).split(","); list = list.filter(t => w.includes(t.category) || w.includes(t.id)); }
+  if (args.exclude) { const w = String(args.exclude).split(","); list = list.filter(t => !w.includes(t.category) && !w.includes(t.id)); }
+  if (args.affects) {
+    // Restrict to tasks on which a conditional strategy can change anything.
+    const st = load("lib/agent/strategy.ts"), names = String(args.affects).split(",");
+    list = list.filter(t => {
+      const q = typeof t.question === "function" ? t.question("x1") : t.question;
+      const cs = access.accessibleCourses(t.user), h = Boolean(t.before), text = [q, t.before || ""].join("\n").trim();
+      const hit = {
+        prefetch_search: () => Boolean(st.searchIntent(q, cs, "auto", h)),
+        inline_skills: () => st.matchedSkills(t.user.role, text).length > 0,
+        early_quiz: () => st.quizIntent(q),
+        rule_quiz: () => Boolean(st.ruleQuiz(q, cs, h, t.user.role)),
+        entity_memory: () => h,
+      };
+      return names.some(n => !hit[n] || hit[n]());
+    });
+  }
+  if (args.limit) list = shuffle(list, rng(Number(args.seed || 3))).slice(0, Number(args.limit));
+  console.log(`共 ${list.length} 个任务${arms ? ` × ${arms.length} 组` : ""}${reps > 1 ? ` × ${reps} 次` : ""}`);
+  if (args.dry) { for (const t of list) console.log(t.id, t.before ? `[${t.before}] ` : "", typeof t.question === "function" ? t.question("X") : t.question); process.exit(0); }
+  const full = args.arm === "full";
+  process.env.AGENT_TOOL_ROUTING = full ? "off" : "on";
+  const prefix = suite === "base" ? "" : `${suite}-`;
+  const plan = arms || [{ arm: full ? "full" : "routed", strategy: args.strategy }];
+  const jobs = [];
+  for (let rep = 0; rep < reps; rep++) {
+    // The plain benchmark keeps its original order; experiments reshuffle every repetition.
+    const order = arms || reps > 1 ? shuffle(list, rng(100 + rep)) : list;
+    order.forEach((t, i) => { for (let k = 0; k < plan.length; k++) jobs.push({ t, rep, ...plan[(k + i + rep) % plan.length] }); });
+  }
+  const label = args.label || (arms ? `${prefix}ab` : `${prefix}${plan[0].arm}`);
+  const rows = args.summarize ? JSON.parse(fs.readFileSync(args.summarize, "utf8")) : await runJobs(label, jobs);
+  const of = a => rows.filter(r => r.arm === a);
+  let out;
+  if (arms) {
+    out = { suite, repeats: reps, tasks: list.length, ...(args.affects ? { affects: args.affects } : {}), order: "interleaved_counterbalanced",
+      arms: Object.fromEntries(arms.map(a => [a.arm, { strategy: a.strategy, ...summarize(of(a.arm)), failures: undefined }])),
+      vs_control: Object.fromEntries(arms.slice(1).map(a => [a.arm, compareArms(of(arms[0].arm), of(a.arm))])) };
+    console.table(Object.fromEntries(Object.entries(out.arms).map(([k, s]) => [k, { ok: s.success_rate, s: s.avg_latency_s, start: s.avg_answer_start_s, calls: s.avg_model_calls, prompt: s.avg_prompt_tokens, cache: s.cache_hit_rate, uncached: s.avg_uncached_tokens, out: s.avg_completion_tokens, aux: s.avg_aux_calls, tools: s.avg_tools_exposed }])));
+    console.log(JSON.stringify(out.vs_control));
+  } else {
+    out = { [full ? "all_tools" : "routed_tools"]: summarize(rows) };
+    console.log(JSON.stringify(out, null, 2));
+  }
+  report(args.section || (arms ? `agent_ab_${label}` : suite === "base" ? "agent" : `agent_${suite}`), out);
+  await host.close();
+  db.getDb().close();
+  process.exit(0);
+}
