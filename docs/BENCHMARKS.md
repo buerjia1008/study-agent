@@ -1,6 +1,6 @@
 # 评测与压测报告
 
-测量日期：2026-12-29。原始汇总数据在 [`eval/reports/latest.json`](../eval/reports/latest.json)。
+测量日期：2026-12-29。原始汇总数据在 [`eval/reports/latest.json`](../eval/reports/latest.json)。各项优化的调参过程和放弃的方案见 [优化记录](OPTIMIZATIONS.md)。
 
 - 机器：AMD Ryzen 7 4800H（8 核 16 线程）、约 16 GB 内存、Windows、Node.js 24.19。
 - 数据：本地导入的 3 门高校课程，2993 个资料片段、1106 道题。公开仓库自带的演示数据规模更小，复现出的数值会不同。

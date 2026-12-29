@@ -15,6 +15,7 @@ data/*.db-*
 eval/last-report.json
 data/eval/
 data/backups/
+*.local.md
 
 # runtime
 node_modules/

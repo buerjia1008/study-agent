@@ -125,6 +125,7 @@ npm run build && npm run bench:load
 
 - [平台功能全览](docs/OVERVIEW.md)
 - [评测与压测报告](docs/BENCHMARKS.md)
+- [优化记录](docs/OPTIMIZATIONS.md)
 - [便携运行与迁移](docs/PORTABILITY.md)
 - [教学与管理业务流程](docs/WORKFLOWS.md)
 - [架构说明](docs/ARCHITECTURE.md)
@@ -133,6 +134,7 @@ npm run build && npm run bench:load
 - [平台接口](docs/CONTRACT.md)
 - [MCP 接入](mcp/README.md)
 - [桌面应用](desktop/README.md)
+- [分岗位亮点](docs/ROLE_HIGHLIGHTS.md)
 - [项目复盘与简历说明](docs/RESUME_NOTES.md)
 
 ## 数据范围
