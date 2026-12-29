@@ -55,7 +55,7 @@ type AgentEvent = {
 - `approval`: 需要用户确认的操作。`data:{approval_id,title,description,details?:any}`
 - `status`: 一般状态或降级提示，`content`。
 - `error`: `content` 错误信息。
-- `done`: `data:{conversation_id,message_id,usage}`。`usage` 记录 `model_calls`、`prompt_tokens`、`completion_tokens`、`cached_tokens`、`tools_available`、`tools_exposed` 和 `tool_expansions`。
+- `done`: `data:{conversation_id,message_id,usage}`。`usage` 记录 `model_calls`、`prompt_tokens`、`completion_tokens`、`cached_tokens`、`tools_available`、`tools_exposed` 和 `tool_expansions`；`aux_calls`、`aux_prompt_tokens`、`aux_completion_tokens` 单独统计出题、参数抽取等工具内部的模型调用。
 
 前端合并规则：按 `id` 保存；若新事件有 `delta`，追加到已有 `content`；其他字段覆盖。持久化事件只含完整 `content`。
 
@@ -98,5 +98,6 @@ type WebPage = {
 - MCP 服务状态为 `connected` 或 `fallback`。
 - 思维导图产物额外包含 `root`、`svg`、`image`；图表产物额外包含 `chart: {type,labels,series,unit}`、`svg`、`image`；卡片产物额外包含 `cards`。`content` 同时提供可读的文本内容。
 - `DELETE /api/browser?id=<page_id>` 删除一条浏览记录；不传 `id` 清空当前用户的浏览记录。
-- 外部 MCP 客户端连接方式见 `mcp/README.md`。桌面应用启动方式见 `desktop/README.md`。- 每个用户最多同时运行 4 个任务；全局上限由 `AGENT_MAX_RUNS`（默认 100）控制，超过时返回 429。
+- 外部 MCP 客户端连接方式见 `mcp/README.md`。桌面应用启动方式见 `desktop/README.md`。
+- 每个用户最多同时运行 4 个任务；全局上限由 `AGENT_MAX_RUNS`（默认 100）控制，超过时返回 429。
 - `GET /api/health` → `{ok, uptime_s, llm, retrieval, active_runs}`，无需登录；数据库不可用时返回 503。

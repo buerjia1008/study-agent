@@ -56,3 +56,7 @@ type Props = { user: any; navigate: Navigate };
 ```
 
 智能体前端的专属样式写在 `src/components/agent/agent.css`，由智能体组件自行导入。
+
+## 按需加载
+
+业务视图通过 `src/components/shared/lazy.tsx` 加载。首页和登录页用到的小组件放在独立文件中，不要从体积较大的视图文件导入；跨视图共用的样式在入口引入。

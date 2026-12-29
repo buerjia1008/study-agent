@@ -9,8 +9,8 @@
 ## 亮点
 
 - **双入口，一份业务**：160 余个接口同时服务页面、智能助手和外部 MCP 客户端。
-- **87 个工具按需装配**：意图感知路由让输入 token 减少 45%，82 项端到端任务通过 97.6%。
-- **面向课件的 RAG**：版面清洗、得分融合和多级重排，MRR@10 从 0.682 提升到 0.735（级联重排 0.769）。
+- **87 个工具按需装配**：意图感知路由让输入 token 减少 45%，152 项端到端任务中基础集通过 97.6%、进阶集通过 95.7%。
+- **面向课件的 RAG**：版面清洗、得分融合和多级重排，MRR@10 从 0.682 提升到 0.735，接入交叉编码器后为 0.791。
 - **并发优化**：混合压测吞吐提升到约 3 倍，P95 降低约 70%。
 - **免安装运行**：`npm run package` 生成 40 MB 的便携应用。
 
@@ -115,10 +115,14 @@ npm run eval
 ```bash
 npm run bench:rag:build   # 从课程资料生成检索评测集
 npm run bench:rag         # 检索消融
-npm run bench:agent       # 真实模型端到端评测，--compare 对比工具路由
+npm run bench:rag:holdout # 生成多相关分级标注集
+npm run bench:rerank      # 交叉编码器调参与验证，需重排服务
+npm run bench:agent       # 真实模型端到端评测，--compare 对比工具路由，--suite=hard 进阶任务
 npm run bench:agent-load  # 运行时并发与容错
+npm run bench:runtime     # 工具输出、索引更新与调用治理
 npm run bench:rpc         # 接口耗时
-npm run build && npm run bench:load
+npm run build && npm run bench:bundle   # 首屏体积
+npm run bench:load
 ```
 
 ## 文档

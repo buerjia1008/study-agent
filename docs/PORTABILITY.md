@@ -63,7 +63,7 @@ npm run doctor                   # 在新机器上检查环境
 | --- | --- | --- |
 | 对话模型 | OpenAI 兼容 `/chat/completions`，支持工具调用 | 平台页面可用，对话不可用 |
 | 向量模型 | OpenAI 兼容 `/embeddings` | BM25 + 特征重排 |
-| 重排模型 | Cohere / Jina / vLLM 风格 `/rerank` | 本地特征重排，或用对话模型级联重排 |
+| 重排模型 | Cohere / Jina / vLLM 风格 `/rerank`，或 `scripts/bench/rerank-server.py`（不含在便携包内） | 本地特征重排，或用对话模型级联重排 |
 | Office 转 PDF | Windows 上的 Office、LibreOffice 或无头浏览器 | 显示提取的文本 |
 | 桌面窗口 | Electron、Edge、Chrome、Chromium | 提示用任意浏览器打开 |
 
