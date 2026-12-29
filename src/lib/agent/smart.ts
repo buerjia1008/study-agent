@@ -220,7 +220,7 @@ export const smartTools: ToolDef[] = [
     return saveCards(ctx, { cards, deck: a.deck || "复习卡片", course_id: courseOf(ctx, a.course_id) });
   }, { write: true }),
 
-  tool("calculate", "计算与统计", "执行数学表达式计算、描述性统计、相关性分析或单位换算。表达式支持 + - * / % ^、括号、阶乘，以及 sin、cos、sqrt、ln、log 等函数。", {
+  tool("calculate", "计算与统计", "执行数学表达式计算、描述性统计、相关性分析或单位换算。表达式支持 + - * / % ^、括号、阶乘、百分号、省略乘号，以及 sin、cos、sqrt、ln、log 等函数。log(x) 是常用对数，log(x, b) 以 b 为底。", {
     expressions: A(S("数学表达式"), "一个或多个数学表达式，例如 (3+5)*2、sqrt(16)", 20),
     values: A(N("数值"), "用于统计的一组数值", 5000),
     other_values: A(N("数值"), "可选的第二组数值，用于计算相关系数和线性回归", 5000),

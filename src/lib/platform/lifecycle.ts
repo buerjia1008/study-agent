@@ -588,22 +588,26 @@ export const lifecycleHandlers: Handlers = {
     const course = courseAccess(u, text(p.course_id, "课程"));
     const files = courseFiles(u, course.id);
     const students = isStaff(u) ? uniq(classStudents(teachingClasses(u, course.id).map((c) => c.id)).map((s) => s.id as string)) : [];
+    const knowledge = new Map(all("SELECT chapter_id, COUNT(*) n FROM knowledge_points WHERE course_id=? GROUP BY chapter_id", [course.id])
+      .map((r) => [r.chapter_id as string, Number(r.n)]));
+    const metaRows = all("SELECT key, value FROM platform_meta WHERE key LIKE 'preview:%' OR key LIKE 'preview_guide:%'");
+    const metaMap = new Map(metaRows.map((r) => [r.key as string, parse<Row>(r.value, {})]));
     return {
       chapters: chaptersOf(course.id).map((ch, i) => {
-        const s = previewState(u.id, ch.id);
-        const guide = meta<Row>(guideKey(ch.id), {});
+        const s = { ...emptyPreview(), ...(metaMap.get(previewKey(u.id, ch.id)) || {}) };
+        const guide = metaMap.get(guideKey(ch.id)) || {};
         const fs = Array.isArray(guide.file_ids) ? files.filter((f) => guide.file_ids.includes(f.id)) : filesOf(files, ch);
         return {
           id: ch.id, title: ch.title, index: i + 1,
           file_count: fs.length,
-          knowledge_count: get("SELECT COUNT(*) n FROM knowledge_points WHERE chapter_id=?", [ch.id])!.n,
+          knowledge_count: knowledge.get(ch.id) || 0,
           completed: Boolean(s.completed),
           started: Boolean(s.updated_at),
-          read_count: fs.filter((f) => s.read_files.includes(f.id)).length,
+          read_count: fs.filter((f) => Array.isArray(s.read_files) && s.read_files.includes(f.id)).length,
           has_notes: Boolean(String(s.notes || "").trim() || String(s.questions || "").trim()),
           ...(isStaff(u) ? {
             student_count: students.length,
-            completed_students: students.filter((id) => meta<Row>(previewKey(id, ch.id), {}).completed).length,
+            completed_students: students.filter((id) => metaMap.get(previewKey(id, ch.id))?.completed).length,
           } : {}),
         };
       }),

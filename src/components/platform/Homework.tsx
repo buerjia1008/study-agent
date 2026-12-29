@@ -218,6 +218,28 @@ function StudentHomework({ data, reload }: { data: any; reload: () => void }) {
     return () => clearTimeout(t);
   }, [content, answers, attachments, dirty, editable, uploading, h.id]);
 
+  useEffect(() => {
+    const flush = () => {
+      const cur = latest.current;
+      if (!cur.dirty || !editable || manualSaving.current) return;
+      autosave.current = autosave.current.then(async () => {
+        try {
+          await rpc("homework.submit", {
+            id: h.id, content: cur.content, answers: cur.answers,
+            attachment_ids: cur.attachments.map((f) => f.id), draft: true,
+          });
+        } catch {
+          // Leaving the page should not block navigation; the next visit can retry.
+        }
+      });
+    };
+    window.addEventListener("pagehide", flush);
+    return () => {
+      window.removeEventListener("pagehide", flush);
+      flush();
+    };
+  }, [editable, h.id]);
+
   async function save(draft: boolean) {
     if (!draft) {
       const unanswered = questions.filter((q) => !String(answers[q.id] || "").trim()).length;

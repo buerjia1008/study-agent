@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import { randomBytes } from "node:crypto";
 import { all, fail, get, insert, now, parse, run, tx, uid, update, type Row } from "../core/db";
-import { hashPassword, notify, userById, verifyPassword, type User } from "../core/access";
+import { hashPassword, hashPasswordAsync, notify, userById, verifyPassword, type User } from "../core/access";
 import { absolutePath } from "./files";
 import { classHandlers, courseHandlers, setCourseStaff } from "./courses";
 import {
@@ -52,7 +52,7 @@ function createUser(u: User, p: Row): Row {
   const id = uid("u");
   const at = now();
   insert("users", {
-    id, username, password_hash: hashPassword(password), role,
+    id, username, password_hash: typeof p.password_hash === "string" && p.password_hash.includes(":") ? p.password_hash : hashPassword(password), role,
     student_no: "", department: "", ...profile,
     status, created_at: at, updated_at: at,
   });
@@ -534,7 +534,7 @@ const handlers: Handlers = {
     });
     return { ok: true };
   }),
-  "admin.importUsers": (u, p) => tx(() => {
+  "admin.importUsers": async (u, p) => {
     const rows = importRows(p);
     if (!rows.length) return fail("没有可导入的用户");
     if (rows.length > 500) return fail("单次最多导入 500 个用户");
@@ -543,6 +543,16 @@ const handlers: Handlers = {
     const created: Row[] = [];
     const errors: Row[] = [];
     const defaultClass = p.class_id ? String(p.class_id) : "";
+    const hashes = new Map<string, string>();
+    if (!dryRun) {
+      const passwords = new Set<string>();
+      for (const raw of rows) {
+        const password = raw && typeof raw === "object" ? (raw.password || p.default_password) : "";
+        if (typeof password === "string" && password.length >= 6 && password.length <= 128) passwords.add(password);
+      }
+      for (const password of passwords) hashes.set(password, await hashPasswordAsync(password));
+    }
+    return tx(() => {
     // Dry runs use a nested transaction and roll it back after collecting results.
     class DryRun extends Error {}
     try {
@@ -556,6 +566,7 @@ const handlers: Handlers = {
                 if (!p.default_password) fail("缺少密码，请填写密码或设置统一初始密码");
                 item.password = p.default_password;
               }
+              item.password_hash = dryRun ? "dry:run" : hashes.get(String(item.password));
               const classIds = ids(item.class_ids, "班级列表");
               if (defaultClass) classIds.push(defaultClass);
               if (item.invite_code) {
@@ -586,7 +597,8 @@ const handlers: Handlers = {
       items: dryRun ? created.map(({ id: _id, ...rest }) => rest) : created,
       errors,
     };
-  }),
+    });
+  },
   "admin.exportUsers": (u, p) => {
     let users = filteredUsers(p);
     if (p.user_ids !== undefined) {

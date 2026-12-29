@@ -483,10 +483,10 @@ export async function buildTurnSnapshot(user: User, message: string): Promise<Tu
   const mentioned = [...overview.homeworkCards, ...overview.assessmentCards].filter((c) =>
     c.title.length >= 3 && message.includes(c.title));
 
-  const recentCompleted = [...overview.homeworkCards, ...overview.assessmentCards]
+  const completedAll = [...overview.homeworkCards, ...overview.assessmentCards]
     .filter((c) => !c.pending && c.tone === "done")
-    .sort((a, b) => Number(courses.has(String(b.course_id))) - Number(courses.has(String(a.course_id))))
-    .slice(0, 4);
+    .sort((a, b) => Number(courses.has(String(b.course_id))) - Number(courses.has(String(a.course_id))));
+  const recentCompleted = completedAll.slice(0, 4);
 
   const data: Row = {
     作业待办: { 总数: hwPending.length, 条目: hwPending.slice(0, 12).map(describe) },
@@ -508,7 +508,13 @@ export async function buildTurnSnapshot(user: User, message: string): Promise<Tu
     })),
   };
   if (mentioned.length) data.用户提到的任务 = mentioned.slice(0, 5).map(describe);
-  if (recentCompleted.length) data.部分已完成任务 = recentCompleted.map(describe);
+  if (completedAll.length) {
+    data.已完成任务 = {
+      总数: completedAll.length,
+      说明: "这里只列出最近几项，不是全部。按评语、标题、分数或状态查找、列举、汇总时，必须调用作业或测评列表，并在结果分页时继续读取后续页。",
+      条目: recentCompleted.map(describe),
+    };
+  }
 
   const upcoming = events.filter((e) => !e.done && Date.parse(e.start_at) >= Date.now() - 86400_000).slice(0, 5);
   if (upcoming.length) {
@@ -522,7 +528,7 @@ export async function buildTurnSnapshot(user: User, message: string): Promise<Tu
 
   // Keep the injected snapshot bounded while preserving valid JSON.
   const reductions: [string, string?][] = [
-    ["部分已完成任务"], ["近期日程"], ["最近通知"], ["最近公告"], ["测评待办", "条目"], ["作业待办", "条目"],
+    ["已完成任务", "条目"], ["近期日程"], ["最近通知"], ["最近公告"], ["测评待办", "条目"], ["作业待办", "条目"],
   ];
   let text = JSON.stringify(data);
   for (const [key, child] of reductions) {

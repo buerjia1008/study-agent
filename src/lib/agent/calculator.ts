@@ -1,12 +1,16 @@
-const functions: Record<string, (...args: number[]) => number> = {
-  sin: Math.sin, cos: Math.cos, tan: Math.tan, asin: Math.asin, acos: Math.acos, atan: Math.atan,
-  sinh: Math.sinh, cosh: Math.cosh, tanh: Math.tanh,
-  sqrt: Math.sqrt, cbrt: Math.cbrt, abs: Math.abs, ln: Math.log, log: Math.log10,
-  log10: Math.log10, log2: Math.log2, exp: Math.exp, floor: Math.floor, ceil: Math.ceil,
-  round: (x, digits = 0) => Math.round(x * 10 ** digits) / 10 ** digits,
-  min: Math.min, max: Math.max, pow: Math.pow,
-  sum: (...xs) => xs.reduce((a, b) => a + b, 0),
-  avg: (...xs) => xs.reduce((a, b) => a + b, 0) / xs.length,
+const functions: Record<string, { arity: [number, number]; apply: (...args: number[]) => number }> = {
+  sin: { arity: [1, 1], apply: Math.sin }, cos: { arity: [1, 1], apply: Math.cos }, tan: { arity: [1, 1], apply: Math.tan },
+  asin: { arity: [1, 1], apply: Math.asin }, acos: { arity: [1, 1], apply: Math.acos }, atan: { arity: [1, 1], apply: Math.atan },
+  sinh: { arity: [1, 1], apply: Math.sinh }, cosh: { arity: [1, 1], apply: Math.cosh }, tanh: { arity: [1, 1], apply: Math.tanh },
+  sqrt: { arity: [1, 1], apply: Math.sqrt }, cbrt: { arity: [1, 1], apply: Math.cbrt }, abs: { arity: [1, 1], apply: Math.abs },
+  ln: { arity: [1, 1], apply: Math.log },
+  log: { arity: [1, 2], apply: (x, base) => base == null ? Math.log10(x) : Math.log(x) / Math.log(base) },
+  log10: { arity: [1, 1], apply: Math.log10 }, log2: { arity: [1, 1], apply: Math.log2 },
+  exp: { arity: [1, 1], apply: Math.exp }, floor: { arity: [1, 1], apply: Math.floor }, ceil: { arity: [1, 1], apply: Math.ceil },
+  round: { arity: [1, 2], apply: (x, digits = 0) => Math.round(x * 10 ** digits) / 10 ** digits },
+  min: { arity: [1, 32], apply: Math.min }, max: { arity: [1, 32], apply: Math.max }, pow: { arity: [2, 2], apply: Math.pow },
+  sum: { arity: [1, 32], apply: (...xs) => xs.reduce((a, b) => a + b, 0) },
+  avg: { arity: [1, 32], apply: (...xs) => xs.reduce((a, b) => a + b, 0) / xs.length },
 };
 
 export function calculate(expression: string): number {
@@ -23,6 +27,7 @@ export function calculate(expression: string): number {
     tokens.push(m[1] || m[2] || m[3]);
     pos = re.lastIndex;
   }
+  const startsValue = (t: string | undefined) => Boolean(t && (/^(?:\d|\.)/.test(t) || /^[A-Za-z_]/.test(t) || t === "("));
   let i = 0;
   let depth = 0;
   const peek = () => tokens[i];
@@ -42,8 +47,14 @@ export function calculate(expression: string): number {
   }
   function mul(): number {
     let v = unary();
-    while (peek() === "*" || peek() === "/" || peek() === "%") {
-      const op = tokens[i++];
+    while (peek() === "*" || peek() === "/" || peek() === "%" || startsValue(peek())) {
+      const implicit = startsValue(peek());
+      const op = implicit ? "*" : tokens[i++];
+      // A trailing percent is a postfix conversion; percent before another value stays modulo.
+      if (op === "%" && !startsValue(peek())) {
+        v = v / 100;
+        continue;
+      }
       const r = unary();
       if ((op === "/" || op === "%") && r === 0) throw new Error("除数不能为零");
       v = op === "*" ? v * r : op === "/" ? v / r : v % r;
@@ -88,9 +99,10 @@ export function calculate(expression: string): number {
       eat(")");
       return v;
     }
-    if (t === "pi" || t === "PI") return Math.PI;
-    if (t === "e" || t === "E") return Math.E;
-    if (Object.prototype.hasOwnProperty.call(functions, t)) {
+    const name = t.toLowerCase();
+    if (name === "pi") return Math.PI;
+    if (name === "e") return Math.E;
+    if (Object.prototype.hasOwnProperty.call(functions, name)) {
       eat("(");
       const args: number[] = [];
       if (peek() !== ")") {
@@ -101,8 +113,11 @@ export function calculate(expression: string): number {
         } while (true);
       }
       eat(")");
-      if (!args.length) throw new Error(`函数 ${t} 缺少参数`);
-      return functions[t](...args);
+      const fn = functions[name];
+      if (args.length < fn.arity[0] || args.length > fn.arity[1])
+        throw new Error(fn.arity[0] === fn.arity[1] ? `函数 ${name} 需要 ${fn.arity[0]} 个参数` : `函数 ${name} 需要 ${fn.arity[0]} 到 ${fn.arity[1]} 个参数`);
+      if (name === "log" && args.length === 2 && (args[1] <= 0 || args[1] === 1)) throw new Error("对数的底数必须大于 0 且不等于 1");
+      return fn.apply(...args);
     }
     throw new Error(`无法识别：${t}`);
   }

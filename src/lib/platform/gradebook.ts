@@ -3,7 +3,7 @@ import { classAccess, classStudents, courseManage, isStaff, notify, requireStaff
 import { attachmentMetas } from "./files";
 import {
   autoEnabled, calculatedScore, completeGrading, gradeState, gradingQuestions, history, invalidateReview,
-  kindOf, loadRecord, manageRecord, readGrading, recordTable, resultsOf, startTime,
+  attemptFeedback, gradingSelect, kindOf, loadRecord, manageRecord, prefetchAttemptFeedback, readGrading, recordTable, resultsOf, startTime,
   taskColumn, taskLink, taskMax, taskTable,
 } from "./grading-core";
 import { hideQuestion, hideQuestions, isLocked, isSelfAssessment, lockedQuestions, resultVisible } from "./questions";
@@ -54,14 +54,20 @@ function collect(u: User, p: Row) {
       };
       tasks.push(taskInfo);
 
+      const columns = u.role === "student"
+        ? (kind === "homework"
+          ? "id,user_id,status,score,late,submitted_at,reviewed_at,released_at"
+          : "id,user_id,status,score,submitted_at,reviewed_at,released_at")
+        : gradingSelect(kind);
       const allRecords = u.role === "student"
-        ? all(`SELECT * FROM ${recordTable(kind)} WHERE ${taskColumn(kind)}=? AND user_id=? ORDER BY rowid DESC`, [task.id, u.id])
-        : all(`SELECT * FROM ${recordTable(kind)} WHERE ${taskColumn(kind)}=? ORDER BY rowid DESC`, [task.id]);
+        ? all(`SELECT ${columns} FROM ${recordTable(kind)} WHERE ${taskColumn(kind)}=? AND user_id=? ORDER BY rowid DESC`, [task.id, u.id])
+        : all(`SELECT ${columns} FROM ${recordTable(kind)} WHERE ${taskColumn(kind)}=? ORDER BY rowid DESC`, [task.id]);
       const students: Row[] = u.role === "student"
         ? [{ id: u.id, real_name: u.real_name, student_no: u.student_no, class_id: classes[0]?.id || "", class_name: classes.map((c) => c.name).join("、") }]
         : taskStudents(u, kind, task);
 
       const byUser = groupBy(allRecords, (r) => r.user_id);
+      if (kind === "assessment" && isStaff(u)) prefetchAttemptFeedback(allRecords.map((r) => r.id));
       const staff = isStaff(u);
       const link = taskLink(kind, task);
       for (const s of students) {
@@ -268,7 +274,7 @@ function detail(u: User, p: Row): Row {
       ...base,
       questions: qs.map((q) => isLocked(locked, q) ? hideQuestion(q) : q),
       score: record.score,
-      feedback: self ? get("SELECT value FROM platform_meta WHERE key=?", [`attempt_feedback:${record.id}`])?.value || "" : g!.feedback,
+      feedback: self ? attemptFeedback(record.id) : g!.feedback,
       results: results
         .filter((r) => {
           if (!self) return true;

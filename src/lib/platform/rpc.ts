@@ -13,6 +13,7 @@ import { lifecycleHandlers } from "./lifecycle";
 import { enrollmentHandlers } from "./enrollment";
 import { adminHandlers } from "./admin";
 import { gradingHandlers } from "./grading";
+import { withAttemptFeedback } from "./grading-core";
 import { searchKnowledge } from "./rag";
 import { questionHandlers } from "./questions";
 import { accessibleCourses } from "../core/access";
@@ -108,6 +109,6 @@ export async function dispatch(user: User, action: string, params: Record<string
   if (!Object.prototype.hasOwnProperty.call(handlers, action)) return fail(`未知操作：${action}`, 404);
   if (params == null) params = {};
   if (typeof params !== "object" || Array.isArray(params)) return fail("请求参数格式不正确");
-  const result = await withLLMScope({ userId: current.id }, () => readScope(() => handlers[action](current, params as Row)));
+  const result = await withLLMScope({ userId: current.id }, () => readScope(() => withAttemptFeedback(() => handlers[action](current, params as Row))));
   return result === undefined ? { ok: true } : result;
 }

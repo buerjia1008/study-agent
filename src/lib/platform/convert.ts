@@ -97,8 +97,117 @@ elif mode == "render":
 doc.close()
 `;
 
+const WORKER = `
+import sys, json, pymupdf
+for line in sys.stdin:
+    req = json.loads(line)
+    try:
+        doc = pymupdf.open(req["src"])
+        if doc.needs_pass:
+            raise Exception("encrypted PDF")
+        mode = req["mode"]
+        if mode == "extract":
+            units = [{"loc": "第%d页" % (i+1), "text": page.get_text("text")} for i, page in enumerate(doc)]
+            out = {"ok": True, "stdout": json.dumps(units, ensure_ascii=False)}
+        elif mode == "count":
+            out = {"ok": True, "stdout": str(len(doc))}
+        elif mode == "render":
+            n = int(req["page"])
+            if n < 1 or n > len(doc):
+                out = {"ok": False, "stderr": "PAGE_OUT_OF_RANGE", "code": 3}
+            else:
+                page = doc[n-1]
+                rect = page.rect
+                scale = min(1.6, 1800.0 / max(rect.width, rect.height, 1))
+                pix = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), alpha=False, colorspace=pymupdf.csRGB)
+                pix.save(req["dest"], jpg_quality=85)
+                out = {"ok": True, "stdout": ""}
+        else:
+            out = {"ok": False, "stderr": "unknown mode", "code": 2}
+        doc.close()
+    except Exception as e:
+        out = {"ok": False, "stderr": str(e), "code": 1}
+    sys.stdout.write(json.dumps(out, ensure_ascii=False) + "\\n")
+    sys.stdout.flush()
+`;
+
+type PdfWorker = { proc: ReturnType<typeof spawn>; buf: string; waiters: ((line: string) => void)[]; dead: boolean };
+const pdfWorker: { current?: PdfWorker; queue: Promise<unknown> } = { queue: Promise.resolve() };
+
+function pythonCandidates() {
+  return process.env.PYTHON ? [process.env.PYTHON] : process.platform === "win32" ? ["python", "py", "python3"] : ["python3", "python"];
+}
+
+function startWorker(): PdfWorker | null {
+  for (const cmd of pythonCandidates()) {
+    try {
+      const proc = spawn(cmd, ["-u", "-c", WORKER], {
+        windowsHide: true,
+        env: { ...process.env, PYTHONIOENCODING: "utf-8" },
+        stdio: ["pipe", "pipe", "pipe"],
+      });
+      const worker: PdfWorker = { proc, buf: "", waiters: [], dead: false };
+      proc.stdout?.on("data", (chunk: Buffer) => {
+        worker.buf += chunk.toString("utf8");
+        let nl = worker.buf.indexOf("\n");
+        while (nl >= 0) {
+          const line = worker.buf.slice(0, nl);
+          worker.buf = worker.buf.slice(nl + 1);
+          worker.waiters.shift()?.(line);
+          nl = worker.buf.indexOf("\n");
+        }
+      });
+      const die = () => {
+        worker.dead = true;
+        while (worker.waiters.length) worker.waiters.shift()?.("");
+        if (pdfWorker.current === worker) pdfWorker.current = undefined;
+      };
+      proc.on("exit", die);
+      proc.on("error", die);
+      proc.stdin?.on("error", () => {});
+      return worker;
+    } catch {
+      // Try the next interpreter.
+    }
+  }
+  return null;
+}
+
+function workerCall(args: string[], timeout: number): Promise<ProcResult> {
+  const run = async () => {
+    if (!pdfWorker.current || pdfWorker.current.dead) pdfWorker.current = startWorker() || undefined;
+    const worker = pdfWorker.current;
+    if (!worker || !worker.proc.stdin) throw new Error("无法启动 Python");
+    const req = args[0] === "render"
+      ? { mode: "render", src: args[1], page: args[2], dest: args[3] }
+      : { mode: args[0], src: args[1] };
+    const line = await new Promise<string>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        worker.dead = true;
+        try { worker.proc.kill(); } catch {}
+        reject(new Error("文件处理超时"));
+      }, timeout);
+      worker.waiters.push((text) => { clearTimeout(timer); resolve(text); });
+      worker.proc.stdin!.write(JSON.stringify(req) + "\n");
+    });
+    if (!line) throw new Error("PDF 渲染进程已退出");
+    const out = JSON.parse(line);
+    return { code: out.ok ? 0 : Number(out.code || 1), stdout: Buffer.from(String(out.stdout || ""), "utf8"), stderr: String(out.stderr || "") };
+  };
+  const next = pdfWorker.queue.then(run, run);
+  pdfWorker.queue = next.catch(() => undefined);
+  return next;
+}
+
 async function python(args: string[], timeout = 30000): Promise<ProcResult> {
-  const candidates = process.env.PYTHON ? [process.env.PYTHON] : process.platform === "win32" ? ["python", "py", "python3"] : ["python3", "python"];
+  if (process.env.PDF_WORKER !== "0") {
+    try {
+      return await workerCall(args, timeout);
+    } catch {
+      // Fall back to a one-shot process if the resident worker cannot answer.
+    }
+  }
+  const candidates = pythonCandidates();
   let last: any;
   for (const cmd of candidates) {
     try {

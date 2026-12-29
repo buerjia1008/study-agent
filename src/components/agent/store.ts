@@ -260,6 +260,23 @@ function persistedStatus(events: AgentEvent[]): Message["status"] {
   return undefined;
 }
 
+export function forgetConversation(userId: string, id: string) {
+  const b = getBucket(userId);
+  const session = findConversation(userId, id);
+  if (session) {
+    delete b.sessions[session.key];
+    for (const [scope, key] of Object.entries(b.active)) if (key === session.key) delete b.active[scope];
+  }
+  try {
+    for (const scope of ["full", "compact"]) {
+      if (sessionStorage.getItem(storageKey(userId, scope)) === id) sessionStorage.removeItem(storageKey(userId, scope));
+    }
+  } catch {
+    // Storage may be unavailable.
+  }
+  emit();
+}
+
 export async function loadConversation(
   userId: string,
   id: string,
@@ -325,6 +342,89 @@ export async function loadConversation(
     });
   }
   return getSession(userId, key) || s;
+}
+
+const following = new Set<string>();
+
+export async function followConversation(userId: string, id: string) {
+  const token = `${userId}:${id}`;
+  if (following.has(token)) return;
+  following.add(token);
+  let delay = 400;
+  try {
+    while (true) {
+      const session = findConversation(userId, id);
+      if (!session || session.deleted || !session.running || !session.remote) return;
+      try {
+        const res = await fetch(`/api/agent/chat?conversation_id=${encodeURIComponent(id)}`);
+        if (res.status === 401) {
+          window.location.href = "/login";
+          return;
+        }
+        if (res.status === 404 || !res.body) {
+          await loadConversation(userId, id, { force: true, silent: true });
+          return;
+        }
+        if (!res.ok) throw new Error("续流失败");
+        delay = 400;
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder("utf-8");
+        let buffer = "";
+        const apply = (line: string) => {
+          const trimmed = line.trim();
+          if (!trimmed) return;
+          let payload = trimmed.startsWith("data:") ? trimmed.slice(5).trim() : trimmed;
+          if (!payload || payload === "[DONE]") return;
+          let event: AgentEvent;
+          try { event = JSON.parse(payload); } catch { return; }
+          if (!event?.type) return;
+          if (!event.id) event = { ...event, id: localId("event") };
+          updateSession(userId, session.key, (cur) => {
+            const messages = cur.messages.slice();
+            const last = messages[messages.length - 1];
+            if (!last || last.role !== "assistant") return {};
+            const events = mergeEvent(last.events, event);
+            const done = event.type === "done" || event.type === "error";
+            messages[messages.length - 1] = {
+              ...last,
+              events,
+              status: done ? (event.type === "error" ? "error" : "done") : "running",
+              content: event.type === "text" && !event.data?.intermediate ? (event.content || last.content) : last.content,
+            };
+            return {
+              messages,
+              running: !done,
+              remote: !done,
+              error: done ? undefined : cur.error,
+            };
+          });
+        };
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          let nl = buffer.indexOf("\n");
+          while (nl >= 0) {
+            apply(buffer.slice(0, nl));
+            buffer = buffer.slice(nl + 1);
+            nl = buffer.indexOf("\n");
+          }
+        }
+        if (buffer.trim()) apply(buffer);
+        const current = findConversation(userId, id);
+        if (!current?.running || !current.remote) {
+          void refreshConversations(userId);
+          return;
+        }
+      } catch {
+        await new Promise((resolve) => setTimeout(resolve, delay));
+        delay = Math.min(5000, delay * 2);
+        await loadConversation(userId, id, { force: true, silent: true });
+      }
+    }
+  } finally {
+    following.delete(token);
+  }
 }
 
 export async function renameConversation(userId: string, id: string, title: string) {

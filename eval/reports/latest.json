@@ -1505,7 +1505,7 @@
     }
   },
   "rpc_profile": {
-    "measured_at": "2026-12-29T01:51:53.347Z",
+    "measured_at": "2026-12-29T09:07:36.656Z",
     "scale": {
       "students": 600,
       "classes": 12,
@@ -1516,34 +1516,34 @@
       "questions": 1106,
       "chunks": 2993
     },
-    "weighted_mean_ms": 4.62,
+    "weighted_mean_ms": 3.92,
     "actions": {
       "student:session.me": {
-        "ms": 1.7,
+        "ms": 1.61,
         "queries": 36
       },
       "student:dashboard.get": {
-        "ms": 6.84,
-        "queries": 136
+        "ms": 6.93,
+        "queries": 121
       },
       "student:courses.list": {
-        "ms": 1.27,
+        "ms": 1.19,
         "queries": 31
       },
       "student:homework.list": {
-        "ms": 1.49,
+        "ms": 1.41,
         "queries": 43
       },
       "student:assessments.list": {
-        "ms": 2.35,
+        "ms": 2.46,
         "queries": 50
       },
       "student:courses.get": {
-        "ms": 2.49,
+        "ms": 1.79,
         "queries": 32
       },
       "student:questions.list": {
-        "ms": 5.55,
+        "ms": 5.15,
         "queries": 23
       },
       "student:notifications.list": {
@@ -1551,71 +1551,71 @@
         "queries": 3
       },
       "student:wrong.list": {
-        "ms": 1.31,
+        "ms": 1.35,
         "queries": 45
       },
       "student:analytics.get": {
-        "ms": 1.61,
-        "queries": 26
+        "ms": 1.63,
+        "queries": 32
       },
       "student:notes.list": {
         "ms": 0.14,
         "queries": 4
       },
       "student:events.list": {
-        "ms": 0.07,
+        "ms": 0.06,
         "queries": 3
       },
       "student:announcements.list": {
-        "ms": 0.23,
+        "ms": 0.25,
         "queries": 9
       },
       "student:discussions.list": {
-        "ms": 0.49,
+        "ms": 0.28,
         "queries": 9
       },
       "student:files.list": {
-        "ms": 0.34,
+        "ms": 0.25,
         "queries": 5
       },
       "student:grades.list": {
-        "ms": 2.33,
+        "ms": 2.12,
         "queries": 59
       },
       "student:knowledge.graph": {
-        "ms": 1.58,
-        "queries": 16
+        "ms": 1.05,
+        "queries": 23
       },
       "student:notes.save": {
-        "ms": 0.15,
+        "ms": 0.16,
         "queries": 6
       },
       "student:files.progress": {
-        "ms": 0.44,
+        "ms": 0.49,
         "queries": 10
       },
       "student:homework.get": {
-        "ms": 0.85,
+        "ms": 0.74,
         "queries": 25
       },
       "teacher:dashboard.get": {
-        "ms": 100.75,
-        "queries": 153
+        "ms": 83.51,
+        "queries": 121
       },
       "teacher:homework.list": {
-        "ms": 27.54,
+        "ms": 27.56,
         "queries": 50
       },
       "teacher:analytics.get": {
-        "ms": 91.24,
-        "queries": 1245
+        "ms": 68.98,
+        "queries": 39
       },
       "teacher:grades.list": {
-        "ms": 80.75,
-        "queries": 1247
+        "ms": 52.72,
+        "queries": 33
       },
       "teacher:classes.list": {
-        "ms": 1.21,
+        "ms": 1.3,
         "queries": 50
       }
     }
@@ -5232,21 +5232,20 @@
     "p95": 9577.96
   },
   "agent_hard": {
-    "measured_at": "2026-12-29T04:31:04.073Z",
-    "strategy": "prefetch_search",
+    "measured_at": "2026-12-29T09:02:32.757Z",
     "routed_tools": {
       "tasks": 70,
-      "passed": 67,
-      "success_rate": 0.9571,
+      "passed": 70,
+      "success_rate": 1,
       "success_ci95": [
-        0.8814,
-        0.9853
+        0.948,
+        1
       ],
       "completion_rate": 1,
       "tool_selection_accuracy": null,
       "judged_pass_rate": 1,
       "human_in_loop_approval_rate": null,
-      "tool_call_success_rate": 0.9682,
+      "tool_call_success_rate": 0.9608,
       "by_category": {
         "h_challenge": {
           "n": 12,
@@ -5255,18 +5254,18 @@
         },
         "h_compose": {
           "n": 10,
-          "passed": 9,
-          "rate": 0.9
+          "passed": 10,
+          "rate": 1
         },
         "h_dialog": {
           "n": 6,
-          "passed": 5,
-          "rate": 0.8333
+          "passed": 6,
+          "rate": 1
         },
         "h_flow": {
           "n": 13,
-          "passed": 12,
-          "rate": 0.9231
+          "passed": 13,
+          "rate": 1
         },
         "h_qa": {
           "n": 8,
@@ -5289,41 +5288,21 @@
           "rate": 1
         }
       },
-      "avg_prompt_tokens": 29204,
-      "avg_completion_tokens": 773,
-      "cache_hit_rate": 0.4782,
-      "avg_uncached_tokens": 15239,
+      "avg_prompt_tokens": 30257,
+      "avg_completion_tokens": 829,
+      "cache_hit_rate": 0.4759,
+      "avg_uncached_tokens": 15857,
       "avg_aux_calls": 0.09,
-      "avg_aux_tokens": 93,
-      "avg_answer_start_s": 8.26,
-      "avg_model_calls": 3.01,
+      "avg_aux_tokens": 94,
+      "avg_answer_start_s": 11.73,
+      "avg_model_calls": 3.1,
       "avg_tools_available": 56,
       "avg_tools_exposed": 15,
-      "tool_expansion_rate": 0.2286,
-      "avg_latency_s": 10.47,
-      "p50_latency_s": 8.44,
-      "p95_latency_s": 26.41,
-      "failures": [
-        {
-          "id": "h_compose-3",
-          "failed": [
-            "fact",
-            "score"
-          ]
-        },
-        {
-          "id": "h_dialog-5",
-          "failed": [
-            "fact"
-          ]
-        },
-        {
-          "id": "h_flow-1",
-          "failed": [
-            "stored"
-          ]
-        }
-      ]
+      "tool_expansion_rate": 0.2571,
+      "avg_latency_s": 15.44,
+      "p50_latency_s": 11.41,
+      "p95_latency_s": 41.25,
+      "failures": []
     }
   },
   "bundle_before": {

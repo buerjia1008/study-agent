@@ -245,9 +245,14 @@ function TakeAssessment({
   const finishedRef = useRef(false);
   const saveChain = useRef<Promise<any>>(Promise.resolve());
   const limit = timeLimitOf(assessment);
-  const started = new Date(attempt.started_at || Date.now()).getTime();
-  const elapsed = Math.max(0, Math.floor((now - started) / 1000));
-  const remaining = limit ? limit * 60 - elapsed : 0;
+  const skew = useRef(attempt.server_now ? Date.parse(attempt.server_now) - Date.now() : 0);
+  const clock = now + skew.current;
+  const started = new Date(attempt.started_at || clock).getTime();
+  const elapsed = Math.max(0, Math.floor((clock - started) / 1000));
+  const expires = attempt.expires_at ? Date.parse(attempt.expires_at) : 0;
+  const remaining = limit ? (expires ? Math.ceil((expires - clock) / 1000) : limit * 60 - elapsed) : 0;
+  const retryAt = useRef(0);
+  const submitFails = useRef(0);
 
   const persist = useCallback(() => {
     if (!dirtyRef.current || finishedRef.current) return saveChain.current;
@@ -279,12 +284,15 @@ function TakeAssessment({
       await saveChain.current.catch(() => {});
       await rpc("assessments.submit", { id: assessment.id, attempt_id: attempt.id, answers: answersRef.current });
       try { localStorage.removeItem(`study-attempt-${attempt.id}`); } catch {}
+      submitFails.current = 0;
       toast(auto ? "时间已到，试卷已自动提交" : "测评已提交");
       invalidate();
       onFinished();
     } catch (e) {
       finishedRef.current = false;
       setSubmitting(false);
+      submitFails.current++;
+      retryAt.current = Date.now() + Math.min(8000, 500 * 2 ** submitFails.current);
       toastError(e);
     }
   }, [assessment.id, attempt.id, onFinished]);
@@ -308,7 +316,7 @@ function TakeAssessment({
   }, [persist]);
 
   useEffect(() => {
-    if (limit && remaining <= 0 && !finishedRef.current) void submit(true);
+    if (limit && remaining <= 0 && !finishedRef.current && Date.now() >= retryAt.current) void submit(true);
   }, [limit, remaining, submit]);
 
   useEffect(() => {

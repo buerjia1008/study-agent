@@ -990,6 +990,7 @@ async function executeRun(r: RunState, input: ChatInput, courseId: string | null
       }
     }
 
+    let emptyRetries = 0;
     for (let iteration = 0; iteration < maxIterations; iteration++) {
       signal.throwIfAborted();
       const finalIteration = iteration === maxIterations - 1;
@@ -1007,6 +1008,12 @@ async function executeRun(r: RunState, input: ChatInput, courseId: string | null
           scoped({ id: result.textId, type: "text", data: { intermediate: true } });
         }
         if (!result.content.trim()) {
+          if (!finalIteration && emptyRetries < 1) {
+            emptyRetries++;
+            if (result.textId) scoped({ id: result.textId, type: "text", status: "done", data: { intermediate: true } });
+            messages.push({ role: "user", content: "上一轮没有给出回答。请根据已经获得的信息直接完整回答用户，不要返回空白。" });
+            continue;
+          }
           const fallback = "本轮未能生成完整回答，请重试或缩小问题范围。";
           scoped({ type: "text", status: "done", content: fallback, data: { intermediate: false } });
           return fallback;

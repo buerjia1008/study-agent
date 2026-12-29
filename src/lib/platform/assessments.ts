@@ -8,7 +8,7 @@ import {
 } from "./questions";
 import {
   cleanupTaskGrading, finalScore, gradeState, history, initialGrading, notStarted,
-  readGrading, resultsOf,
+  attemptFeedback, prefetchAttemptFeedback, readGrading, rememberAttemptFeedback, resultsOf,
 } from "./grading-core";
 import {
   avg, bool, canSeeTask, latestAttempts, courseIds, courseName, date, directCourseStudents, int, J, marks, must, normalizeAnswers,
@@ -48,7 +48,8 @@ export function attemptView(a: Row, t: Row, viewer?: User): Row {
     max_score: 100,
     total_points: qs.reduce((n, q) => n + Number(q.points || 0), 0),
     expires_at: limit > 0 ? new Date(Date.parse(t.started_at) + limit * 60000).toISOString() : null,
-    feedback: get("SELECT value FROM platform_meta WHERE key=?", [`attempt_feedback:${t.id}`])?.value || "",
+    server_now: new Date().toISOString(),
+    feedback: attemptFeedback(t.id),
     grading_status: state,
     self_practice: isSelfAssessment(a),
   };
@@ -109,7 +110,7 @@ export function assessmentItem(u: User, a: Row): Row {
   } else {
     const students = taskStudents(u, "assessment", a);
     const allowed = new Set(students.map((s) => s.id));
-    const byUser = latestAttempts(a.id);
+    const byUser = latestAttempts(a.id, "user_id,status,score,released_at");
     const latest = students.map((s) => byUser.get(s.id)).filter(Boolean) as Row[];
     const submitted = latest.filter((t) => !["in_progress", "returned"].includes(t.status) && allowed.has(t.user_id));
     const graded = submitted.filter((t) => t.status === "graded");
@@ -183,6 +184,7 @@ function finalize(u: User, a: Row, t: Row, answers: Record<string, string>): Row
     released_at: null,
   });
   run("DELETE FROM platform_meta WHERE key=?", [`attempt_feedback:${t.id}`]);
+  rememberAttemptFeedback(t.id, null);
   history(u, "assessment", a, t.id, "submit", { score: finalScore("assessment", a, grading) });
   logActivity(u, "assessment", `完成了测评《${a.title}》`, a.course_id);
   const teachers = all(
@@ -263,6 +265,11 @@ export const assessmentHandlers: Handlers = {
       }
     } else if (u.role === "student") t = latestAttempt(a.id, u.id);
 
+    if (u.role === "student" && t?.status === "in_progress" && (expired(a, t, 5000) || (overdue(a.due_at, 5000) && !parse<Row>(t.grading_json, {}).revision_allowed))) {
+      tx(() => finalize(u, a, t!, parse(t!.answers_json, {})));
+      t = must("attempts", t.id, "测评记录");
+    }
+
     const qs = parse<Question[]>(a.questions_json, []);
     const reveal = isStaff(u) || Boolean(t && resultVisible(u, "assessment", a, t));
     let questions: Question[] = reveal ? qs : hideQuestions(qs);
@@ -283,14 +290,16 @@ export const assessmentHandlers: Handlers = {
       attempt: t ? attemptView(a, t, u) : null,
     };
     if (u.role === "student") {
-      out.attempts = all("SELECT * FROM attempts WHERE assessment_id=? AND user_id=? ORDER BY started_at DESC,rowid DESC", [a.id, u.id])
-        .map((x) => attemptView(a, x, u));
+      const attempts = all("SELECT * FROM attempts WHERE assessment_id=? AND user_id=? ORDER BY started_at DESC,rowid DESC", [a.id, u.id]);
+      prefetchAttemptFeedback(attempts.map((x) => x.id));
+      out.attempts = attempts.map((x) => attemptView(a, x, u));
     }
     if (isStaff(u)) {
       const allowed = new Set(taskStudents(u, "assessment", a).map((s) => s.id));
-      out.attempts = all("SELECT * FROM attempts WHERE assessment_id=? AND status<>'in_progress' ORDER BY submitted_at DESC", [a.id])
-        .filter((x) => allowed.has(x.user_id))
-        .map((x) => attemptView(a, x, u));
+      const attempts = all("SELECT * FROM attempts WHERE assessment_id=? AND status<>'in_progress' ORDER BY submitted_at DESC", [a.id])
+        .filter((x) => allowed.has(x.user_id));
+      prefetchAttemptFeedback(attempts.map((x) => x.id));
+      out.attempts = attempts.map((x) => attemptView(a, x, u));
     }
     return out;
   },

@@ -29,10 +29,10 @@ function studentClassName(homeworkId: string, userId: string): string {
   )?.name || "";
 }
 
-export function submissionView(u: User, s: Row): Row {
-  const user = get("SELECT real_name,student_no,username FROM users WHERE id=?", [s.user_id]) || {};
+export function submissionView(u: User, s: Row, known?: { user?: Row; class_name?: string; homework?: Row }): Row {
+  const user = known?.user || get("SELECT real_name,student_no,username FROM users WHERE id=?", [s.user_id]) || {};
   const { answers_json, attachments_json, grading_json, ...rest } = s;
-  const h = must("homework", s.homework_id, "作业");
+  const h = known?.homework || must("homework", s.homework_id, "作业");
   const state = gradeState("homework", h, s);
   const base: Row = {
     ...rest,
@@ -40,7 +40,7 @@ export function submissionView(u: User, s: Row): Row {
     attachments: attachmentMetas(u, attachments_json),
     real_name: user.real_name || "",
     student_no: user.student_no || "",
-    class_name: studentClassName(s.homework_id, s.user_id),
+    class_name: known?.class_name ?? studentClassName(s.homework_id, s.user_id),
     grading_status: state,
   };
   if (u.role === "student" && state !== "released") {
@@ -66,6 +66,15 @@ export function submissionView(u: User, s: Row): Row {
     };
   }
   return { ...base, grading: g, results: resultsOf(g), feedback: s.status === "returned" ? s.feedback : g.feedback };
+}
+
+function teacherSubmissionSummary(view: Row): Row {
+  return {
+    id: view.id, homework_id: view.homework_id, user_id: view.user_id,
+    real_name: view.real_name, student_no: view.student_no, class_id: view.class_id, class_name: view.class_name,
+    status: view.status, grading_status: view.grading_status, score: view.score, late: view.late,
+    submitted_at: view.submitted_at, graded_at: view.graded_at, reviewed_at: view.reviewed_at, released_at: view.released_at,
+  };
 }
 
 export function homeworkItem(u: User, h: Row): Row {
@@ -188,9 +197,50 @@ export const homeworkHandlers: Handlers = {
       return { homework: item, questions: hideQuestions(qs), submission: s };
     }
     const allowed = new Set(taskStudents(u, "homework", h).map((s) => s.id));
-    const submissions = all("SELECT * FROM submissions WHERE homework_id=? AND status<>'draft' ORDER BY submitted_at DESC", [h.id])
-      .filter((s) => allowed.has(s.user_id))
-      .map((s) => submissionView(u, s));
+    const wanted = p.submission_id ? String(p.submission_id) : "";
+    const rows = all(
+      `SELECT id,homework_id,user_id,status,score,late,submitted_at,graded_at,reviewed_at,released_at
+       FROM submissions WHERE homework_id=? AND status<>'draft' ORDER BY submitted_at DESC`,
+      [h.id],
+    ).filter((s) => allowed.has(s.user_id));
+    const userIds = uniq(rows.map((s) => s.user_id as string));
+    const users = new Map(userIds.length
+      ? all(`SELECT id,real_name,student_no,username FROM users WHERE id IN (${marks(userIds)})`, userIds).map((r) => [r.id as string, r])
+      : []);
+    const classNames = new Map<string, string>();
+    if (userIds.length) {
+      for (const r of all(
+        `SELECT m.user_id,c.name FROM class_members m
+         JOIN homework_classes hc ON hc.class_id=m.class_id
+         JOIN classes c ON c.id=m.class_id
+         WHERE hc.homework_id=? AND m.status='active' AND m.user_id IN (${marks(userIds)})`,
+        [h.id, ...userIds],
+      )) if (!classNames.has(r.user_id)) classNames.set(r.user_id, r.name);
+      for (const r of all(
+        `SELECT cm.user_id, COALESCE(c.name,'课程直属学生') AS name FROM course_members cm
+         LEFT JOIN classes c ON c.id=cm.class_id
+         WHERE cm.course_id=? AND cm.role='student' AND cm.status='approved' AND cm.user_id IN (${marks(userIds)})`,
+        [h.course_id, ...userIds],
+      )) if (!classNames.has(r.user_id)) classNames.set(r.user_id, r.name);
+    }
+    const submissions = rows.map((s) => {
+      const known = {
+        user: users.get(s.user_id) || {},
+        class_name: classNames.get(s.user_id) || "",
+        homework: h,
+      };
+      if (wanted && s.id === wanted) {
+        const full = get("SELECT * FROM submissions WHERE id=?", [s.id]);
+        return full ? submissionView(u, full, known) : teacherSubmissionSummary({ ...s, ...known.user, class_name: known.class_name, grading_status: gradeState("homework", h, s) });
+      }
+      return teacherSubmissionSummary({
+        ...s,
+        real_name: known.user.real_name,
+        student_no: known.user.student_no,
+        class_name: known.class_name,
+        grading_status: gradeState("homework", h, s),
+      });
+    });
     return { homework: item, questions: qs, submission: null, submissions };
   },
   "homework.save": (u, p) =>

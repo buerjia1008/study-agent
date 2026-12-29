@@ -10,6 +10,7 @@ import { installPack, loadPacks, type Pack } from "./sources";
 import { scheduleEmbedding } from "./rag";
 import { isValidKnowledge, normalizeKnowledge, standardChapter } from "./knowledge";
 import { isSelfAssessment, questionFromRow, resultVisible } from "./questions";
+import { collectMasteryObservations } from "./mastery";
 import {
   avg, bool, canSeeTask, classView, directCourseStudents, ids, int, marks, must, num, ok, round,
   taskClassIds, teachingClasses, text, uniq, userName, type Handlers,
@@ -569,7 +570,7 @@ export const courseHandlers: Handlers = {
     const c = courseAccess(u, text(p.course_id, "课程"));
     const chapters = all("SELECT * FROM chapters WHERE course_id=? ORDER BY sort_order,rowid", [c.id]);
     const kps = all("SELECT * FROM knowledge_points WHERE course_id=? ORDER BY sort_order,rowid", [c.id]);
-    const observations = collectMastery(u, c.id);
+    const observations = collectMasteryObservations(u, [c.id]);
     const nodes: Row[] = [{ id: c.id, label: c.name, type: "course" }];
     const edges: Row[] = [];
     const mastery = (items: number[]) => (items.length ? round(items.reduce((a, b) => a + b, 0) / items.length) : undefined);
@@ -586,53 +587,6 @@ export const courseHandlers: Handlers = {
     return { nodes, edges };
   },
 };
-
-function collectMastery(u: User, courseId: string): { chapter: string; kp: string; value: number }[] {
-  const out: { chapter: string; kp: string; value: number }[] = [];
-  const allowed = new Set(
-    u.role === "student"
-      ? [u.id]
-      : [
-          ...classStudents(teachingClasses(u, courseId).map((c) => c.id)).map((s) => s.id),
-          ...directCourseStudents(courseId)
-            .filter((s) => u.role === "admin" || !s.class_id || teachingClasses(u, courseId).some((c) => c.id === s.class_id))
-            .filter(() => u.role === "admin" || get("SELECT owner_id FROM courses WHERE id=?", [courseId])?.owner_id === u.id ||
-              Boolean(get("SELECT 1 FROM course_members WHERE course_id=? AND user_id=? AND role='teacher' AND status='approved'", [courseId, u.id])))
-            .map((s) => s.id),
-        ],
-  );
-  if (u.role !== "student") {
-    for (const r of all("SELECT user_id FROM course_members WHERE course_id=? AND role='student' AND status<>'approved'", [courseId]))
-      allowed.delete(r.user_id);
-  }
-  const own = u.role === "student";
-  const attempts = all(
-    `SELECT a.assessment_id,a.user_id,a.status,a.released_at,a.grading_json,a.results_json
-     FROM attempts a JOIN assessments s ON s.id=a.assessment_id
-     WHERE s.course_id=? AND a.status IN ('graded','submitted')${own ? " AND a.user_id=?" : ""}`,
-    own ? [courseId, u.id] : [courseId],
-  );
-  const parsed = new Map<string, Row[]>();
-  const assessments = new Map(all("SELECT * FROM assessments WHERE course_id=?", [courseId]).map((a) => [a.id, a]));
-  for (const a of attempts) {
-    if (!allowed.has(a.user_id)) continue;
-    const assessment = assessments.get(a.assessment_id);
-    if (!assessment) continue;
-    if (u.role === "teacher" && !canSeeTask(u, "assessment", assessment)) continue;
-    if (u.role === "student" && !resultVisible(u, "assessment", assessment, a)) continue;
-    let qs = parsed.get(assessment.id);
-    if (!qs) parsed.set(assessment.id, (qs = parse<Row[]>(assessment.questions_json, [])));
-    const grading = parse<Row>(a.grading_json, {});
-    const results: Row[] = Array.isArray(grading?.items) ? grading.items : parse<Row[]>(a.results_json, []);
-    for (const r of results) {
-      if (r.score == null || (r.correct == null && r.source !== "manual")) continue;
-      if (r.source === "pending" || r.source === "ai") continue;
-      const q = qs.find((x) => x.id === r.question_id);
-      if (q) out.push({ chapter: q.chapter || "", kp: q.kp || "", value: r.max_score ? (100 * r.score) / r.max_score : 0 });
-    }
-  }
-  return out;
-}
 
 export function inviteCode(): string {
   const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";

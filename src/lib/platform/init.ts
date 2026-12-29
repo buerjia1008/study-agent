@@ -4,7 +4,7 @@ import { ensureRagSchema, scheduleEmbedding } from "./rag";
 import { installPack, loadPacks } from "./sources";
 import { standardizeExistingData } from "./cleanup";
 import { gradeAll, questionFromRow, percent, type Question } from "./questions";
-import { applyWrong, finalScore, initialGrading } from "./grading-core";
+import { applyWrong, backfillGradingJson, finalScore, initialGrading } from "./grading-core";
 import { ensureGradingSchema } from "./grading-schema";
 import { days, J } from "./util";
 
@@ -56,6 +56,7 @@ export function ensureInit(): void {
     });
   }
   standardizeExistingData();
+  backfillGradingJson();
   g.__platformInitialized = true;
   scheduleEmbedding();
 }

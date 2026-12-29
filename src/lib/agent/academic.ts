@@ -177,7 +177,7 @@ function classNames(ctx: ToolContext, ids: string[] = []) {
 async function findSubmission(ctx: ToolContext, submissionId: string) {
   const s = get("SELECT homework_id FROM submissions WHERE id=?", [submissionId]);
   if (!s) return fail("提交记录不存在", 404);
-  const detail = await rpc(ctx, "homework.get", { id: s.homework_id });
+  const detail = await rpc(ctx, "homework.get", { id: s.homework_id, submission_id: submissionId });
   const sub = (detail.submissions || []).find((x: any) => x.id === submissionId);
   if (!sub) return fail("无权查看该提交记录", 403);
   return { detail, sub };
@@ -365,7 +365,7 @@ export const academicTools: ToolDef[] = [
     homework_id: id("作业"),
     submission_id: S("教师查看某位学生的提交记录 ID"),
   }, ["homework_id"], async (ctx, a) => {
-    const d = await rpc(ctx, "homework.get", { id: a.homework_id });
+    const d = await rpc(ctx, "homework.get", { id: a.homework_id, submission_id: a.submission_id });
     if (a.submission_id && d.submissions) {
       d.submissions = d.submissions.filter((s: any) => s.id === a.submission_id);
       if (!d.submissions.length) return fail("找不到该提交记录", 404);

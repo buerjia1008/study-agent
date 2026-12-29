@@ -9,6 +9,8 @@ import { listFiles } from "./files";
 import {
   avg, canSeeTask, groupBy, latestAttempts, courseIds, directCourseStudents, marks, round, taskStudents, teachingClasses, uniq, type Handlers,
 } from "./util";
+import { isSelfAssessment } from "./questions";
+import { collectMasteryObservations } from "./mastery";
 
 type Observation = {
   course_id: string; chapter: string; kp: string; value: number; correct: boolean; user_id: string;
@@ -55,28 +57,6 @@ function analytics(u: User, p: Row): Row {
     }
   }
 
-  // Parse each task's question snapshot once instead of once per submission.
-  const indexQuestions = (questions: unknown) => {
-    const m = new Map<unknown, Row>();
-    for (const q of parse<Row[]>(questions, [])) if (!m.has(q.id)) m.set(q.id, q);
-    return m;
-  };
-  const addObservations = (courseId: string, userId: string, qs: Map<unknown, Row>, results: unknown) => {
-    for (const r of parse<Row[]>(results, [])) {
-      if (r.correct == null) continue;
-      const q = qs.get(r.question_id);
-      if (!q) continue;
-      observations.push({
-        course_id: courseId,
-        chapter: q.chapter || "未分章节",
-        kp: q.kp || "综合知识",
-        value: Number(r.max_score) ? (Number(r.score) / Number(r.max_score)) * 100 : 0,
-        correct: Boolean(r.correct),
-        user_id: userId,
-      });
-    }
-  };
-
   let homeworkTotal = 0, homeworkSubmitted = 0, homeworkGraded = 0;
   let assessmentTotal = 0, assessmentSubmitted = 0;
   const homeworkScores: number[] = [], assessmentScores: number[] = [];
@@ -99,9 +79,8 @@ function analytics(u: User, p: Row): Row {
       }
       if (u.role === "student") targets = targets.filter((id) => id === u.id);
       const subs = new Map((u.role === "student"
-        ? all("SELECT * FROM submissions WHERE homework_id=? AND user_id=?", [h.id, u.id])
-        : all("SELECT * FROM submissions WHERE homework_id=?", [h.id])).map((s) => [s.user_id, s]));
-      const qs = indexQuestions(h.questions_json);
+        ? all("SELECT user_id,status,score,released_at FROM submissions WHERE homework_id=? AND user_id=?", [h.id, u.id])
+        : all("SELECT user_id,status,score,released_at FROM submissions WHERE homework_id=?", [h.id])).map((s) => [s.user_id, s]));
       const scores: number[] = [];
       for (const sid of targets) {
         homeworkTotal++;
@@ -122,9 +101,6 @@ function analytics(u: User, p: Row): Row {
           scores.push(score);
           homeworkScores.push(score);
           st?.homework_scores.push(score);
-        }
-        if (included) {
-          if (qs.size) addObservations(h.course_id, sid, qs, resultsOf(readGrading("homework", h, s)));
         }
       }
       if (scores.length)
@@ -158,9 +134,8 @@ function analytics(u: User, p: Row): Row {
       const scores: number[] = [];
       let lastDate = a.created_at;
       if (!targets.length) continue;
-      const latest = latestAttempts(a.id, "*", u.role === "student" ? u.id : undefined);
+      const latest = latestAttempts(a.id, "user_id,status,score,reviewed_at,released_at,submitted_at", u.role === "student" ? u.id : undefined);
       const self = isSelfAssessment(a);
-      const qs = indexQuestions(a.questions_json);
       for (const sid of targets) {
         const t = latest.get(sid);
         const st = studentMap.get(sid);
@@ -175,7 +150,6 @@ function analytics(u: User, p: Row): Row {
         }
         if (u.role === "student" && !self && !t.released_at) continue;
         if (!self && !t.reviewed_at && !t.released_at) continue;
-        addObservations(a.course_id, sid, qs, self ? t.results_json : resultsOf(readGrading("assessment", a, t)));
         if (t.status === "graded" && t.score != null) {
           scores.push(Number(t.score));
           assessmentScores.push(Number(t.score));
@@ -190,6 +164,8 @@ function analytics(u: User, p: Row): Row {
         });
     }
   }
+
+  observations.push(...collectMasteryObservations(u, cs, selectedClass?.id));
 
   const chapterMap = new Map<string, Row>();
   const knowledgeMap = new Map<string, Row>();
@@ -287,9 +263,6 @@ function analytics(u: User, p: Row): Row {
   if (staff) out.students = students;
   return out;
 }
-
-import { isSelfAssessment } from "./questions";
-import { readGrading, resultsOf } from "./grading-core";
 
 function canSeeDirectStudent(u: User, courseId: string, s: Row): boolean {
   if (u.role === "admin") return true;

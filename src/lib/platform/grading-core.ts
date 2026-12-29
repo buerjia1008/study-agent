@@ -1,4 +1,6 @@
-import { all, fail, get, insert, now, parse, run, uid, update, type Row } from "../core/db";
+import { AsyncLocalStorage } from "node:async_hooks";
+import { all, fail, get, insert, now, parse, run, tx, uid, update, type Row } from "../core/db";
+import { marks } from "./util";
 import { courseManage, notify, type User } from "../core/access";
 import { ensureGradingSchema } from "./grading-schema";
 import {
@@ -98,6 +100,89 @@ export function initialGrading(kind: TaskKind, task: Row, record: Row): Grading 
   };
 }
 
+const feedbackScopes = new AsyncLocalStorage<Map<string, string>>();
+
+/** Keep attempt feedback lookups inside one request so a later write can refresh them. */
+export function withAttemptFeedback<T>(fn: () => T): T {
+  if (feedbackScopes.getStore()) return fn();
+  return feedbackScopes.run(new Map(), fn);
+}
+
+export function rememberAttemptFeedback(recordId: string, value: string | null) {
+  const map = feedbackScopes.getStore();
+  if (!map) return;
+  if (value == null) map.delete(recordId);
+  else map.set(recordId, value);
+}
+
+export function prefetchAttemptFeedback(recordIds: string[]) {
+  const map = feedbackScopes.getStore();
+  if (!map || !recordIds.length) return;
+  const missing = [...new Set(recordIds)].filter((id) => id && !map.has(id));
+  for (let i = 0; i < missing.length; i += 400) {
+    const chunk = missing.slice(i, i + 400);
+    const keys = chunk.map((id) => `attempt_feedback:${id}`);
+    const rows = all(`SELECT key,value FROM platform_meta WHERE key IN (${marks(keys)})`, keys);
+    const found = new Map(rows.map((row) => [String(row.key).slice("attempt_feedback:".length), String(row.value ?? "")]));
+    for (const id of chunk) map.set(id, found.get(id) || "");
+  }
+}
+
+export function attemptFeedback(recordId: string): string {
+  const map = feedbackScopes.getStore();
+  if (map?.has(recordId)) return map.get(recordId) || "";
+  const value = get("SELECT value FROM platform_meta WHERE key=?", [`attempt_feedback:${recordId}`])?.value || "";
+  map?.set(recordId, value);
+  return value;
+}
+
+const EMPTY_GRADING = "length(COALESCE(grading_json,''))<3";
+
+/** Columns needed to reconstruct or read grading. Answer bodies are loaded only when grading_json is still empty. */
+export function gradingSelect(kind: TaskKind): string {
+  if (kind === "homework") {
+    return `id,homework_id,user_id,status,score,late,submitted_at,graded_at,feedback,grading_json,reviewed_at,released_at,
+      CASE WHEN ${EMPTY_GRADING} THEN answers_json END AS answers_json,
+      CASE WHEN ${EMPTY_GRADING} THEN content END AS content`;
+  }
+  return `id,assessment_id,user_id,status,score,submitted_at,started_at,grading_json,reviewed_at,released_at,
+    CASE WHEN ${EMPTY_GRADING} THEN answers_json END AS answers_json,
+    CASE WHEN ${EMPTY_GRADING} THEN results_json END AS results_json`;
+}
+
+function hasStoredGrading(record: Row): boolean {
+  const stored = parse<Row>(record.grading_json, {});
+  return Boolean(stored && Array.isArray(stored.items));
+}
+
+/** Older databases added grading_json with a default of {}. Persist the same reconstruction the read path already uses. */
+export function backfillGradingJson(): number {
+  ensureGradingSchema();
+  let changed = 0;
+  const fill = (kind: TaskKind) => {
+    const table = recordTable(kind);
+    const taskCol = taskColumn(kind);
+    const rows = all(
+      `SELECT * FROM ${table} WHERE status NOT IN ('draft','in_progress') AND ${EMPTY_GRADING}`,
+    );
+    for (const record of rows) {
+      if (hasStoredGrading(record)) continue;
+      const task = get(`SELECT * FROM ${taskTable(kind)} WHERE id=?`, [record[taskCol]]);
+      if (!task) continue;
+      const grading = readGrading(kind, task, record);
+      const values: Row = { grading_json: J(grading) };
+      if (kind === "assessment") values.results_json = J(resultsOf(grading));
+      update(table, record.id, values);
+      changed++;
+    }
+  };
+  tx(() => {
+    fill("homework");
+    fill("assessment");
+  });
+  return changed;
+}
+
 export function readGrading(kind: TaskKind, task: Row, record: Row): Grading {
   const stored = parse<Row>(record.grading_json, {});
   if (stored && Array.isArray(stored.items)) {
@@ -141,7 +226,7 @@ export function readGrading(kind: TaskKind, task: Row, record: Row): Grading {
   }
   const feedback = kind === "homework"
     ? record.feedback || ""
-    : get("SELECT value FROM platform_meta WHERE key=?", [`attempt_feedback:${record.id}`])?.value || "";
+    : attemptFeedback(record.id);
   return {
     version: 1,
     items,
@@ -328,6 +413,7 @@ export function saveGrading(kind: TaskKind, task: Row, record: Row, g: Grading, 
   } else {
     values.results_json = J(resultsOf(g));
     run("INSERT OR REPLACE INTO platform_meta(key,value) VALUES (?,?)", [`attempt_feedback:${record.id}`, g.feedback || ""]);
+    rememberAttemptFeedback(record.id, g.feedback || "");
   }
   update(recordTable(kind), record.id, values);
   return must(recordTable(kind), record.id);
@@ -349,7 +435,10 @@ export function cleanupTaskGrading(kind: TaskKind, task: Row) {
       retractWrong(kind, task, r);
       clearGradeNotifications(kind, task, r.user_id);
     }
-    if (kind === "assessment") run("DELETE FROM platform_meta WHERE key=?", [`attempt_feedback:${r.id}`]);
+    if (kind === "assessment") {
+      run("DELETE FROM platform_meta WHERE key=?", [`attempt_feedback:${r.id}`]);
+      rememberAttemptFeedback(r.id, null);
+    }
   }
   run("DELETE FROM grade_appeals WHERE task_type=? AND task_id=?", [kind, task.id]);
 }

@@ -27,7 +27,7 @@ import {
 import {
   Attachment, closeTab, contextLabel, createSession, deleteConversation,
   findConversation, getBucket, getSession, interactionId, isPendingInteraction,
-  loadConversation, PanelTab, rememberActive, rememberedConversation,
+  followConversation, forgetConversation, loadConversation, PanelTab, rememberActive, rememberedConversation,
   refreshConversations, renameConversation, sendMessage, stopGeneration,
   openTab, updateSession, useStore,
 } from "./store";
@@ -207,17 +207,30 @@ export default function AgentWorkspace(props: AgentWorkspaceProps) {
     setShowJump(false);
   }, [userId, scope]);
 
-  const selectConversation = useCallback((id: string) => {
+  const recoverMissing = useCallback((id: string, session: { loadError?: string }) => {
+    if (!session.loadError?.includes("会话不存在")) return;
+    forgetConversation(userId, id);
+    const fresh = createSession(userId);
+    activate(fresh.key);
+  }, [activate, userId]);
+
+  const selectConversation = useCallback((id: string, recover = false) => {
     const existing = findConversation(userId, id);
     if (existing) {
       activate(existing.key);
-      if (!existing.running) void loadConversation(userId, id, { force: true, silent: existing.loaded });
+      if (!existing.running) {
+        void loadConversation(userId, id, { force: true, silent: existing.loaded }).then((session) => {
+          if (recover) recoverMissing(id, session);
+        });
+      }
     } else {
-      void loadConversation(userId, id);
+      void loadConversation(userId, id).then((session) => {
+        if (recover) recoverMissing(id, session);
+      });
       const created = findConversation(userId, id);
       if (created) activate(created.key);
     }
-  }, [activate, userId]);
+  }, [activate, recoverMissing, userId]);
 
   const newConversation = useCallback((draft = "") => {
     const current = getSession(userId, activeRef.current);
@@ -274,18 +287,19 @@ export default function AgentWorkspace(props: AgentWorkspaceProps) {
     if (remembered) {
       activate(remembered.key);
       if (remembered.conversationId && !remembered.running) {
-        void loadConversation(userId, remembered.conversationId, { force: true, silent: remembered.loaded });
+        const id = remembered.conversationId;
+        void loadConversation(userId, id, { force: true, silent: remembered.loaded }).then((session) => recoverMissing(id, session));
       }
       return;
     }
     const saved = rememberedConversation(userId, scope);
     if (saved) {
-      selectConversation(saved);
+      selectConversation(saved, true);
       return;
     }
     const s = createSession(userId);
     activate(s.key);
-  }, [userId, scope, routeConversation, prompt, routeWeb, activate, selectConversation]);
+  }, [userId, scope, routeConversation, prompt, routeWeb, activate, selectConversation, recoverMissing]);
 
   // Recover if the active conversation was deleted from another workspace.
   useEffect(() => {
@@ -342,29 +356,13 @@ export default function AgentWorkspace(props: AgentWorkspaceProps) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [contextSignature]);
 
-  // Poll conversations that continue running on the server after a reload or disconnect.
+  // Follow the server replay stream after a reload or disconnect.
   const remoteRunning = Boolean(session?.remote && session?.running);
   const remoteId = session?.conversationId;
   useEffect(() => {
-    if (!remoteRunning || !remoteId || !activeKey) return;
-    let cancelled = false;
-    let timer: ReturnType<typeof setTimeout>;
-    const poll = async () => {
-      await loadConversation(userId, remoteId, { force: true, silent: true });
-      if (cancelled) return;
-      const s = getSession(userId, activeKey);
-      if (s?.running && s.remote) timer = setTimeout(poll, 1200);
-      else {
-        if (s) updateSession(userId, activeKey, { error: undefined });
-        void refreshConversations(userId);
-      }
-    };
-    timer = setTimeout(poll, 800);
-    return () => {
-      cancelled = true;
-      clearTimeout(timer);
-    };
-  }, [remoteRunning, remoteId, activeKey, userId]);
+    if (!remoteRunning || !remoteId) return;
+    void followConversation(userId, remoteId);
+  }, [remoteRunning, remoteId, userId]);
 
   // Open newly received browser pages while following a remote run.
   const remoteBrowserSeen = useRef<Record<string, Set<string>>>({});
@@ -400,7 +398,26 @@ export default function AgentWorkspace(props: AgentWorkspaceProps) {
     }
   }, [session, userId]);
 
-  const draft = session?.draft || "";
+  const [draftText, setDraftText] = useState(session?.draft || "");
+  const draftRef = useRef(session?.draft || "");
+  const draftKey = useRef(activeKey);
+  useEffect(() => {
+    if (draftKey.current && draftKey.current !== activeKey) {
+      updateSession(userId, draftKey.current, { draft: draftRef.current });
+    }
+    draftKey.current = activeKey;
+    const next = getSession(userId, activeKey)?.draft || "";
+    draftRef.current = next;
+    setDraftText(next);
+  }, [activeKey, userId]);
+  useEffect(() => {
+    const next = session?.draft || "";
+    if (next === draftRef.current) return;
+    if (document.activeElement === textareaRef.current) return;
+    draftRef.current = next;
+    setDraftText(next);
+  }, [session?.draft]);
+  const draft = draftText;
   useLayoutEffect(() => {
     const el = textareaRef.current;
     if (!el) return;
@@ -650,10 +667,12 @@ export default function AgentWorkspace(props: AgentWorkspaceProps) {
       return;
     }
     const attachments = s.attachments.map((a) => a.file).filter(Boolean);
-    const text = s.draft.trim() || (attachments.length ? "请分析我上传的附件，并总结主要内容。" : "");
+    const text = draftRef.current.trim() || (attachments.length ? "请分析我上传的附件，并总结主要内容。" : "");
     if (!text) return;
-    const originalDraft = s.draft;
+    const originalDraft = draftRef.current;
     const originalAttachments = s.attachments;
+    draftRef.current = "";
+    setDraftText("");
     updateSession(userId, key, { draft: "", attachments: [] });
     stickRef.current = true;
     setShowJump(false);
@@ -666,6 +685,8 @@ export default function AgentWorkspace(props: AgentWorkspaceProps) {
       onFailure: () => {
         const cur = getSession(userId, key);
         if (cur && !cur.draft && !cur.attachments.length) {
+          draftRef.current = originalDraft;
+          setDraftText(originalDraft);
           updateSession(userId, key, {
             draft: originalDraft,
             attachments: originalAttachments,
@@ -795,7 +816,7 @@ export default function AgentWorkspace(props: AgentWorkspaceProps) {
   const uploading = session.attachments.some((a) => a.status === "uploading");
   const failedUpload = session.attachments.some((a) => a.status === "error");
   const canSend = !session.running && !session.loading && !session.loadError &&
-    !uploading && !failedUpload && Boolean(session.draft.trim() || session.attachments.length);
+    !uploading && !failedUpload && Boolean(draftText.trim() || session.attachments.length);
   const lastAssistantIndex = session.messages.map((m) => m.role).lastIndexOf("assistant");
   const activeTab = session.tabs.find((t) => t.id === session.activeTab) || session.tabs[0];
 
@@ -1165,8 +1186,12 @@ export default function AgentWorkspace(props: AgentWorkspaceProps) {
             <textarea
               ref={textareaRef}
               className="ag-composer-input"
-              value={session.draft}
-              onChange={(e) => patch({ draft: e.target.value })}
+              value={draftText}
+              onChange={(e) => {
+                draftRef.current = e.target.value;
+                setDraftText(e.target.value);
+              }}
+              onBlur={() => patch({ draft: draftRef.current })}
               onCompositionStart={() => { composingRef.current = true; }}
               onCompositionEnd={() => { composingRef.current = false; }}
               onKeyDown={(e) => {

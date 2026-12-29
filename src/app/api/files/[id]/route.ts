@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { Readable } from "node:stream";
 import { requireUser } from "@/lib/core/access";
 import { fail, get } from "@/lib/core/db";
 import { ensureInit } from "@/lib/platform/init";
@@ -146,19 +147,12 @@ export async function GET(req: Request, context: { params: Promise<{ id: string 
         h.set("Content-Range", `bytes */${stat.size}`);
         return new Response(null, { status: 416, headers: h });
       }
-      const fd = fs.openSync(abs, "r");
-      try {
-        const buffer = Buffer.alloc(end - start + 1);
-        fs.readSync(fd, buffer, 0, buffer.length, start);
-        h.set("Content-Range", `bytes ${start}-${end}/${stat.size}`);
-        h.set("Content-Length", String(buffer.length));
-        return new Response(bytes(buffer), { status: 206, headers: h });
-      } finally {
-        fs.closeSync(fd);
-      }
+      h.set("Content-Range", `bytes ${start}-${end}/${stat.size}`);
+      h.set("Content-Length", String(end - start + 1));
+      return new Response(Readable.toWeb(fs.createReadStream(abs, { start, end })) as ReadableStream, { status: 206, headers: h });
     }
     h.set("Content-Length", String(stat.size));
-    return new Response(bytes(fs.readFileSync(abs)), { headers: h });
+    return new Response(Readable.toWeb(fs.createReadStream(abs)) as ReadableStream, { headers: h });
   } catch (e) {
     return errorResponse(e);
   }
