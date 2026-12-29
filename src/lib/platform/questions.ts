@@ -1,6 +1,6 @@
 import { all, fail, get, insert, now, parse, run, uid, update, type Row } from "../core/db";
 import { courseManage, isStaff, type User } from "../core/access";
-import { completeJSON } from "../core/llm";
+import { checkCancelled, completeJSON } from "../core/llm";
 import { ensureGradingSchema } from "./grading-schema";
 import { isValidKnowledge, normalizeKnowledge } from "./knowledge";
 import { canSeeTask, courseIds, courseName, int, J, marks, num, resolveChapter, round, shuffle, similarity, str, text, tokenize, type Handlers } from "./util";
@@ -627,6 +627,7 @@ ${context.join("\n---\n").slice(0, 10000)}
       { timeoutMs: 90000 },
     );
   } catch (e: any) {
+    checkCancelled();
     return fail(`智能出题失败：${e?.message || "请稍后重试"}`, 502);
   }
   const list: Row[] = Array.isArray(result) ? result : Array.isArray(result?.items) ? result.items : Array.isArray(result?.questions) ? result.questions : [];

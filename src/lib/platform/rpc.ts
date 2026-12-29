@@ -1,5 +1,6 @@
 import { all, fail, get, insert, now, readScope, run, uid, type Row } from "../core/db";
 import { hashPassword, userById, verifyPassword, type User } from "../core/access";
+import { withLLMScope } from "../core/llm";
 import { ensureInit } from "./init";
 import { classHandlers, courseHandlers, courseCard, validatePassword, validateUsername } from "./courses";
 import { fileHandlers } from "./files";
@@ -107,6 +108,6 @@ export async function dispatch(user: User, action: string, params: Record<string
   if (!Object.prototype.hasOwnProperty.call(handlers, action)) return fail(`未知操作：${action}`, 404);
   if (params == null) params = {};
   if (typeof params !== "object" || Array.isArray(params)) return fail("请求参数格式不正确");
-  const result = await readScope(() => handlers[action](current, params as Row));
+  const result = await withLLMScope({ userId: current.id }, () => readScope(() => handlers[action](current, params as Row)));
   return result === undefined ? { ok: true } : result;
 }

@@ -1,6 +1,6 @@
 import { all, fail, get, insert, now, parse, run, tx, uid, update, type Row } from "../core/db";
 import { classAccess, classStudents, courseManage, logActivity, notify, type User } from "../core/access";
-import { completeJSON } from "../core/llm";
+import { checkCancelled, completeJSON } from "../core/llm";
 import { attachmentMetas, readUnits, validateAttachments } from "./files";
 import { gradeAll, hideQuestion, hideQuestions, isLocked, lockedQuestions, prepareQuestions, sameQuestions, validateKnowledge, type Question } from "./questions";
 import {
@@ -383,6 +383,7 @@ ${attachmentText.slice(0, 18000)}
         { timeoutMs: 90000 },
       );
     } catch (e: any) {
+      checkCancelled();
       return fail(`智能批阅失败：${e?.message || "请稍后重试"}`, 502);
     }
     const score = Number(result?.score);

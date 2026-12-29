@@ -3,13 +3,14 @@ type Gate = { active: number; queue: (() => void)[] };
 const g = globalThis as unknown as { __studyGates?: Map<string, Gate> };
 const gates = (g.__studyGates ||= new Map());
 
-export async function acquire(name: string, limit: number, signal?: AbortSignal): Promise<() => void> {
+export async function acquire(name: string, limit: number, signal?: AbortSignal, maxQueue = Infinity): Promise<() => void> {
   let gate = gates.get(name);
   if (!gate) gates.set(name, (gate = { active: 0, queue: [] }));
   const gt = gate;
   signal?.throwIfAborted();
   if (gt.active < Math.max(1, limit)) gt.active++;
   else {
+    if (gt.queue.length >= maxQueue) throw Object.assign(new Error("模型请求排队过多，请稍后再试"), { status: 429, busy: true });
     await new Promise<void>((resolve, reject) => {
       const grant = () => { signal?.removeEventListener("abort", abort); resolve(); };
       const abort = () => {
@@ -27,6 +28,9 @@ export async function acquire(name: string, limit: number, signal?: AbortSignal)
     released = true;
     const next = gt.queue.shift();
     if (next) next(); // hand the slot over directly
-    else gt.active--;
+    else {
+      gt.active--;
+      if (!gt.active && gt === gates.get(name)) gates.delete(name);
+    }
   };
 }

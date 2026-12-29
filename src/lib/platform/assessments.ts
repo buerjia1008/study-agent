@@ -1,3 +1,4 @@
+import { checkCancelled } from "../core/llm";
 import { all, fail, get, insert, now, parse, run, tx, uid, update, type Row } from "../core/db";
 import { classAccess, classStudents, courseAccess, courseManage, isStaff, logActivity, notify, type User } from "../core/access";
 import {
@@ -350,6 +351,7 @@ export const assessmentHandlers: Handlers = {
       try {
         generated = await generateAIQuestions(u, { ...p, count: aiCount });
       } catch (e) {
+        checkCancelled();
         if (!available.length) throw e;
       }
       const seen = new Set(generated.map((q) => q.stem.trim()));

@@ -1,6 +1,6 @@
 import { all, fail, get, now, parse, tx, update, type Row } from "../core/db";
 import { courseManage, notify, type User } from "../core/access";
-import { completeJSON } from "../core/llm";
+import { checkCancelled, completeJSON } from "../core/llm";
 import { readUnits } from "./files";
 import {
   applyWrong, automaticItem, calculatedScore, clearGradeNotifications,
@@ -335,6 +335,7 @@ ${attachmentText}
       { timeoutMs: 60000 },
     );
   } catch {
+    checkCancelled();
     return { ok: false, error: "智能评分暂时不可用，请稍后重试或由教师手动评分。", items: [], skipped };
   }
 
