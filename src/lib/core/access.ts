@@ -1,7 +1,7 @@
-import { createHmac, randomBytes, scryptSync, timingSafeEqual } from "node:crypto";
+import { createHmac, randomBytes, scrypt, scryptSync, timingSafeEqual } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { all, fail, get, insert, now, storageDir, uid, type Row } from "./db";
+import { tx, all, fail, get, insert, now, storageDir, uid, type Row } from "./db";
 
 export type User = {
   id: string;
@@ -32,11 +32,27 @@ export function verifyPassword(password: string, stored: string): boolean {
   const b = Buffer.from(hash, "hex");
   return a.length === b.length && timingSafeEqual(a, b);
 }
+// Login verification runs on libuv's thread pool so bursts of logins do not block other requests.
+export function verifyPasswordAsync(password: string, stored: string): Promise<boolean> {
+  const [salt, hash] = (stored || "").split(":");
+  if (!salt || !hash) return Promise.resolve(false);
+  return new Promise((resolve, reject) =>
+    scrypt(password, salt, 32, (err, key) => {
+      if (err) return reject(err);
+      const b = Buffer.from(hash, "hex");
+      resolve(key.length === b.length && timingSafeEqual(key, b));
+    }),
+  );
+}
+let cachedSecret: { file: string; value: string } | undefined;
 function secret(): string {
   if (process.env.AUTH_SECRET && process.env.AUTH_SECRET !== "change-me-in-local-env") return process.env.AUTH_SECRET;
+  const dir = process.env.DATA_DIR || "";
+  if (cachedSecret?.file === dir) return cachedSecret.value;
   const p = path.join(storageDir(), ".session-secret");
   if (!fs.existsSync(p)) fs.writeFileSync(p, randomBytes(32).toString("hex"));
-  return fs.readFileSync(p, "utf8");
+  cachedSecret = { file: dir, value: fs.readFileSync(p, "utf8") };
+  return cachedSecret.value;
 }
 export function signSession(userId: string): string {
   const version = Number(get("SELECT session_version FROM users WHERE id=?", [userId])?.session_version || 0);
@@ -218,8 +234,12 @@ export function classStudents(classIds: string[]): Row[] {
   );
 }
 export function notify(userIds: string[], title: string, content = "", link = "") {
-  for (const id of new Set(userIds))
-    insert("notifications", { id: uid("nt"), user_id: id, title, content, link, is_read: 0, created_at: now() });
+  if (!userIds.length) return;
+  // One transaction per broadcast instead of one commit per recipient.
+  tx(() => {
+    for (const id of new Set(userIds))
+      insert("notifications", { id: uid("nt"), user_id: id, title, content, link, is_read: 0, created_at: now() });
+  });
 }
 export function logActivity(u: User, type: string, detail = "", courseId: string | null = null) {
   insert("activity", { id: uid("ac"), user_id: u.id, course_id: courseId, type, detail, created_at: now() });

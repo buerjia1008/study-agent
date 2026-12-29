@@ -9,7 +9,7 @@ import {
 import { hideQuestion, hideQuestions, isLocked, isSelfAssessment, lockedQuestions, resultVisible } from "./questions";
 import { paginate, toCSV } from "./question-bank";
 import {
-  avg, bool, canSeeTask, courseIds, courseName, date, directCourseStudents, J, marks, must,
+  avg, bool, canSeeTask, groupBy, latestAttempts, courseIds, courseName, date, directCourseStudents, J, marks, must,
   requireTask, round, setTaskClasses, taskClassIds, taskStudents, text, uniq, userName,
   visibleTaskClasses, type Handlers, type TaskKind,
 } from "./util";
@@ -61,11 +61,14 @@ function collect(u: User, p: Row) {
         ? [{ id: u.id, real_name: u.real_name, student_no: u.student_no, class_id: classes[0]?.id || "", class_name: classes.map((c) => c.name).join("、") }]
         : taskStudents(u, kind, task);
 
+      const byUser = groupBy(allRecords, (r) => r.user_id);
+      const staff = isStaff(u);
+      const link = taskLink(kind, task);
       for (const s of students) {
         if (classMembers && !classMembers.has(s.id)) continue;
         if (p.class_id === "__direct__" && !s.direct) continue;
         if (p.student_id && s.id !== String(p.student_id)) continue;
-        const mine = allRecords.filter((r) => r.user_id === s.id);
+        const mine = byUser.get(s.id) || [];
         const chosen: (Row | null)[] = mine.length
           ? (bool(p.all_attempts) ? mine : [mine[0]])
           : [null];
@@ -77,7 +80,7 @@ function collect(u: User, p: Row) {
           if (studentHidden || !r || ["draft", "in_progress", "returned"].includes(r.status)) score = null;
           let ready = false;
           let pendingItems = 0;
-          if (isStaff(u) && r && ["submitted", "graded"].includes(r.status)) {
+          if (staff && r && ["submitted", "graded"].includes(r.status)) {
             const g = readGrading(kind, task, r);
             ready = completeGrading(g);
             pendingItems = g.total_override != null ? 0 : g.items.filter((i) => i.score == null).length;
@@ -96,9 +99,9 @@ function collect(u: User, p: Row) {
             late: Boolean(r?.late),
             submitted_at: r?.submitted_at || null,
             released_at: released ? r?.released_at || null : null,
-            ...(isStaff(u) ? { reviewed_at: r?.reviewed_at || null, ready, pending_items: pendingItems } : {}),
+            ...(staff ? { reviewed_at: r?.reviewed_at || null, ready, pending_items: pendingItems } : {}),
             self_practice: self,
-            link: taskLink(kind, task),
+            link,
           });
         }
       }
@@ -106,6 +109,9 @@ function collect(u: User, p: Row) {
   }
   return { rows, tasks };
 }
+
+const zhCollator = new Intl.Collator("zh-CN");
+const compare = new Intl.Collator().compare;
 
 function filtered(u: User, p: Row) {
   const { rows, tasks } = collect(u, p);
@@ -133,10 +139,10 @@ function filtered(u: User, p: Row) {
     switch (sort) {
       case "score_desc": return (b.percentage ?? -1) - (a.percentage ?? -1);
       case "score_asc": return (a.percentage ?? 101) - (b.percentage ?? 101);
-      case "student": return String(a.student_no || a.real_name).localeCompare(String(b.student_no || b.real_name), "zh-CN");
-      case "submitted_asc": return String(a.submitted_at || "9999").localeCompare(String(b.submitted_at || "9999"));
-      case "title": return String(a.title).localeCompare(String(b.title), "zh-CN");
-      default: return String(b.submitted_at || "").localeCompare(String(a.submitted_at || ""));
+      case "student": return zhCollator.compare(String(a.student_no || a.real_name), String(b.student_no || b.real_name));
+      case "submitted_asc": return compare(String(a.submitted_at || "9999"), String(b.submitted_at || "9999"));
+      case "title": return zhCollator.compare(String(a.title), String(b.title));
+      default: return compare(String(b.submitted_at || ""), String(a.submitted_at || ""));
     }
   });
   return { list, counts, tasks };
@@ -501,8 +507,9 @@ export const gradebookHandlers: Handlers = {
     const a = requireTask(u, "assessment", p.id);
     courseManage(u, a.course_id);
     if (a.status !== "published") return fail("只能提醒已发布且未关闭的测评");
+    const latest = latestAttempts(a.id, "user_id,status");
     const missing = taskStudents(u, "assessment", a).filter((s) => {
-      const t = get("SELECT status FROM attempts WHERE assessment_id=? AND user_id=? ORDER BY started_at DESC,rowid DESC LIMIT 1", [a.id, s.id]);
+      const t = latest.get(s.id);
       return !t || ["in_progress", "returned"].includes(t.status);
     });
     notify(missing.map((s) => s.id), "测评提醒", `请完成${courseName(a.course_id)}的测评《${a.title}》`, taskLink("assessment", a));

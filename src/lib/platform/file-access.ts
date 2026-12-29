@@ -85,20 +85,23 @@ export function searchableFiles(u: User, courseId?: string | null): Row[] {
        WHERE (f.kind='course' AND (f.visibility<>'private' OR f.owner_id=?) AND EXISTS(
           SELECT 1 FROM courses c WHERE c.id=f.course_id AND c.archived=0 AND
           (c.owner_id=? OR EXISTS(SELECT 1 FROM class_courses cc WHERE cc.course_id=c.id AND cc.teacher_id=?)
-           OR EXISTS(SELECT 1 FROM course_members cm WHERE cm.course_id=c.id AND cm.user_id=? AND cm.role='teacher' AND cm.status='approved')))
+           OR EXISTS(SELECT 1 FROM course_members cm WHERE cm.course_id=c.id AND cm.user_id=? AND cm.role='teacher' AND cm.status='approved'))))
        OR (f.kind IN ('personal','artifact') AND f.owner_id=?)`,
       [u.id, u.id, u.id, u.id, u.id],
     );
   } else {
     rows = all(
       `SELECT ${FILE_COLUMNS} FROM files f
-       WHERE (f.kind='course' AND f.visibility='course' AND EXISTS(
+       WHERE (f.kind='course' AND f.visibility='course' AND
+        ( EXISTS(
           SELECT 1 FROM courses c JOIN class_courses cc ON cc.course_id=c.id
           JOIN class_members m ON m.class_id=cc.class_id
           WHERE c.id=f.course_id AND c.archived=0 AND m.user_id=? AND m.status='active'
-          AND NOT EXISTS(SELECT 1 FROM course_members x WHERE x.course_id=c.id AND x.user_id=m.user_id AND x.role='student' AND x.status<>'approved'))
-       OR EXISTS(SELECT 1 FROM courses c JOIN course_members cm ON cm.course_id=c.id
-          WHERE c.id=f.course_id AND c.archived=0 AND cm.user_id=? AND cm.role='student' AND cm.status='approved'))
+          AND NOT EXISTS(SELECT 1 FROM course_members x WHERE x.course_id=c.id AND x.user_id=m.user_id AND x.role='student' AND x.status<>'approved')
+        ) OR EXISTS(
+          SELECT 1 FROM courses c JOIN course_members cm ON cm.course_id=c.id
+          WHERE c.id=f.course_id AND c.archived=0 AND cm.user_id=? AND cm.role='student' AND cm.status='approved'
+        ) ))
        OR (f.kind IN ('personal','artifact') AND f.owner_id=?)`,
       [u.id, u.id, u.id],
     );

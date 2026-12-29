@@ -18,6 +18,30 @@ export function ensurePlatformSchema() {
     CREATE INDEX IF NOT EXISTS idx_attempts_assessment ON attempts(assessment_id,user_id);
     CREATE INDEX IF NOT EXISTS idx_notifications_user ON notifications(user_id,is_read);
     CREATE INDEX IF NOT EXISTS idx_activity_user ON activity(user_id,created_at);
+    CREATE INDEX IF NOT EXISTS idx_activity_time ON activity(created_at);
+    CREATE INDEX IF NOT EXISTS idx_members_user ON class_members(user_id,status);
+    CREATE INDEX IF NOT EXISTS idx_class_courses_course ON class_courses(course_id);
+    CREATE INDEX IF NOT EXISTS idx_class_courses_teacher ON class_courses(teacher_id);
+    CREATE INDEX IF NOT EXISTS idx_users_no ON users(student_no);
+    CREATE INDEX IF NOT EXISTS idx_users_status ON users(status);
+    CREATE INDEX IF NOT EXISTS idx_chapters_course ON chapters(course_id);
+    CREATE INDEX IF NOT EXISTS idx_kp_course ON knowledge_points(course_id);
+    CREATE INDEX IF NOT EXISTS idx_files_owner ON files(owner_id);
+    CREATE INDEX IF NOT EXISTS idx_homework_course ON homework(course_id);
+    CREATE INDEX IF NOT EXISTS idx_assessments_course ON assessments(course_id);
+    CREATE INDEX IF NOT EXISTS idx_attempts_user ON attempts(user_id,assessment_id);
+    CREATE INDEX IF NOT EXISTS idx_wrong_course ON wrong_questions(course_id,mastered);
+    CREATE INDEX IF NOT EXISTS idx_notes_user ON notes(user_id);
+    CREATE INDEX IF NOT EXISTS idx_reading_file ON reading(file_id,completed);
+    CREATE INDEX IF NOT EXISTS idx_notifications_time ON notifications(user_id,created_at);
+    CREATE INDEX IF NOT EXISTS idx_discussions_course ON discussions(course_id);
+    CREATE INDEX IF NOT EXISTS idx_discussions_parent ON discussions(parent_id);
+    CREATE INDEX IF NOT EXISTS idx_events_user ON events(user_id,start_at);
+    CREATE INDEX IF NOT EXISTS idx_conv_user ON conversations(user_id,updated_at);
+    CREATE INDEX IF NOT EXISTS idx_memories_user ON memories(user_id);
+    CREATE INDEX IF NOT EXISTS idx_cards_user ON flashcards(user_id);
+    CREATE INDEX IF NOT EXISTS idx_appeals_status ON grade_appeals(status);
+    CREATE INDEX IF NOT EXISTS idx_audit_time ON audit_logs(created_at);
   `);
 }
 

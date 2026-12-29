@@ -1,4 +1,4 @@
-import { DatabaseSync } from "node:sqlite";
+import { DatabaseSync, type StatementSync } from "node:sqlite";
 import fs from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
@@ -169,7 +169,8 @@ export function getDb(): DatabaseSync {
   const file = configured ? path.resolve(configured) : path.join(dataDir(), "platform.db");
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const db = new DatabaseSync(file);
-  db.exec("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;");
+  // WAL + NORMAL keeps commits durable across application crashes without an fsync per commit.
+  db.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-16000; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;");
   db.exec(schema);
   migrateBusiness(db);
   g.__businessMigration = 1;
@@ -181,15 +182,73 @@ function clean(params: unknown[]): any[] {
   return params.map((p) => (p === undefined ? null : typeof p === "boolean" ? Number(p) : p));
 }
 
+// Reuse compiled statements; business code repeats a small set of SQL shapes.
+const statements = new Map<string, StatementSync>();
+function stmt(sql: string): StatementSync {
+  let s = statements.get(sql);
+  if (s) return s;
+  s = getDb().prepare(sql);
+  if (statements.size >= 1000) statements.delete(statements.keys().next().value!);
+  statements.set(sql, s);
+  return s;
+}
+
+// Read memoization limited to one synchronous section. Any write on this
+// connection (detected through total_changes) or rollback discards it.
+let scope: Map<string, any> | null = null;
+let scopeChanges = -1;
+let changeStmt: StatementSync | undefined;
+function totalChanges(): number {
+  changeStmt ||= getDb().prepare("SELECT total_changes() AS n");
+  return Number((changeStmt.get() as Row).n);
+}
+export function readScope<T>(fn: () => T): T {
+  if (scope || process.env.DB_READ_CACHE === "0") return fn();
+  scope = new Map();
+  try {
+    return fn();
+  } finally {
+    scope = null;
+  }
+}
+function cacheKey(kind: string, sql: string, params: any[]): string | null {
+  if (!scope || params.length > 40 || !/^\s*SELECT/i.test(sql)) return null;
+  for (const p of params) if (p !== null && typeof p === "object") return null;
+  const n = totalChanges();
+  if (n !== scopeChanges) {
+    scope.clear();
+    scopeChanges = n;
+  }
+  return kind + sql + "\0" + JSON.stringify(params);
+}
+
 export function all<T = Row>(sql: string, params: unknown[] = []): T[] {
-  return getDb().prepare(sql).all(...clean(params)).map((r) => ({ ...r })) as T[];
+  const args = clean(params);
+  const key = cacheKey("a", sql, args);
+  if (key) {
+    let rows = scope!.get(key) as Row[] | undefined;
+    if (!rows) {
+      rows = stmt(sql).all(...args) as Row[];
+      if (rows.length <= 2000) scope!.set(key, rows);
+    }
+    return rows.map((r) => ({ ...r })) as T[];
+  }
+  return stmt(sql).all(...args).map((r) => ({ ...r })) as T[];
 }
 export function get<T = Row>(sql: string, params: unknown[] = []): T | undefined {
-  const r = getDb().prepare(sql).get(...clean(params));
+  const args = clean(params);
+  const key = cacheKey("g", sql, args);
+  let r: Row | undefined;
+  if (key && scope!.has(key)) r = scope!.get(key);
+  else {
+    r = stmt(sql).get(...args) as Row | undefined;
+    if (key) scope!.set(key, r);
+  }
   return r ? ({ ...r } as T) : undefined;
 }
 export function run(sql: string, params: unknown[] = []) {
-  return getDb().prepare(sql).run(...clean(params));
+  scope?.clear();
+  return stmt(sql).run(...clean(params));
 }
 export function insert(table: string, values: Row): Row {
   const keys = Object.keys(values);
@@ -221,6 +280,7 @@ export function tx<T>(fn: () => T): T {
     return result;
   } catch (e) {
     db.exec(outer ? "ROLLBACK" : `ROLLBACK TO ${sp}; RELEASE ${sp}`);
+    scope?.clear();
     depth--;
     throw e;
   }

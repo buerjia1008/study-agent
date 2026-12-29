@@ -269,6 +269,24 @@ export function taskStudents(u: User, kind: TaskKind, task: Row): Row[] {
   const seen = new Set<string>();
   return list.filter((s) => !excluded.has(s.id) && (seen.has(s.id) ? false : (seen.add(s.id), true)));
 }
+/** Latest attempt per student for one assessment, loaded in a single query. */
+export function latestAttempts(assessmentId: string, columns = "*", userId?: string): Map<string, Row> {
+  const rows = userId
+    ? all(`SELECT ${columns} FROM attempts WHERE assessment_id=? AND user_id=? ORDER BY started_at ASC,rowid ASC`, [assessmentId, userId])
+    : all(`SELECT ${columns} FROM attempts WHERE assessment_id=? ORDER BY started_at ASC,rowid ASC`, [assessmentId]);
+  return new Map(rows.map((r) => [r.user_id as string, r]));
+}
+export function groupBy<T>(list: T[], key: (x: T) => string): Map<string, T[]> {
+  const m = new Map<string, T[]>();
+  for (const x of list) {
+    const k = key(x);
+    const g = m.get(k);
+    if (g) g.push(x);
+    else m.set(k, [x]);
+  }
+  return m;
+}
+
 export function canSeeTask(u: User, kind: TaskKind, task: Row): boolean {
   if (!canReadCourse(u, task.course_id)) return false;
   if (u.role === "admin") return true;

@@ -1,6 +1,6 @@
 import { get, now, run } from "@/lib/core/db";
 import { audit } from "@/lib/platform/membership";
-import { userById, verifyPassword } from "@/lib/core/access";
+import { userById, verifyPasswordAsync } from "@/lib/core/access";
 import { ensureInit } from "@/lib/platform/init";
 import { body, checkOrigin, errorResponse, json, sessionCookie } from "@/lib/platform/http";
 
@@ -24,7 +24,7 @@ export async function POST(req: Request) {
     const row =
       get("SELECT id,password_hash,status FROM users WHERE username=?", [username]) ||
       get("SELECT id,password_hash,status FROM users WHERE student_no<>'' AND student_no=? LIMIT 1", [username]);
-    if (!row || !verifyPassword(password, row.password_hash)) {
+    if (!row || !(await verifyPasswordAsync(password, row.password_hash))) {
       const active = record && record.until > Date.now() ? record : { count: 0, until: Date.now() + 5 * 60000 };
       active.count++;
       if (attempts.size > 1000) attempts.clear();

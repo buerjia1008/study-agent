@@ -605,11 +605,14 @@ function collectMastery(u: User, courseId: string): { chapter: string; kp: strin
     for (const r of all("SELECT user_id FROM course_members WHERE course_id=? AND role='student' AND status<>'approved'", [courseId]))
       allowed.delete(r.user_id);
   }
+  const own = u.role === "student";
   const attempts = all(
-    `SELECT a.*,s.questions_json FROM attempts a JOIN assessments s ON s.id=a.assessment_id
-     WHERE s.course_id=? AND a.status IN ('graded','submitted')`,
-    [courseId],
+    `SELECT a.assessment_id,a.user_id,a.status,a.released_at,a.grading_json,a.results_json
+     FROM attempts a JOIN assessments s ON s.id=a.assessment_id
+     WHERE s.course_id=? AND a.status IN ('graded','submitted')${own ? " AND a.user_id=?" : ""}`,
+    own ? [courseId, u.id] : [courseId],
   );
+  const parsed = new Map<string, Row[]>();
   const assessments = new Map(all("SELECT * FROM assessments WHERE course_id=?", [courseId]).map((a) => [a.id, a]));
   for (const a of attempts) {
     if (!allowed.has(a.user_id)) continue;
@@ -617,7 +620,8 @@ function collectMastery(u: User, courseId: string): { chapter: string; kp: strin
     if (!assessment) continue;
     if (u.role === "teacher" && !canSeeTask(u, "assessment", assessment)) continue;
     if (u.role === "student" && !resultVisible(u, "assessment", assessment, a)) continue;
-    const qs = parse<Row[]>(a.questions_json, []);
+    let qs = parsed.get(assessment.id);
+    if (!qs) parsed.set(assessment.id, (qs = parse<Row[]>(assessment.questions_json, [])));
     const grading = parse<Row>(a.grading_json, {});
     const results: Row[] = Array.isArray(grading?.items) ? grading.items : parse<Row[]>(a.results_json, []);
     for (const r of results) {

@@ -10,7 +10,7 @@ import {
   readGrading, resultsOf,
 } from "./grading-core";
 import {
-  avg, bool, canSeeTask, courseIds, courseName, date, directCourseStudents, int, J, marks, must, normalizeAnswers,
+  avg, bool, canSeeTask, latestAttempts, courseIds, courseName, date, directCourseStudents, int, J, marks, must, normalizeAnswers,
   num, ok, overdue, requireTask, round, setTaskClasses, shuffle, targets, taskClassIds,
   taskStudents, text, visibleTaskClasses, type Handlers,
 } from "./util";
@@ -108,7 +108,8 @@ export function assessmentItem(u: User, a: Row): Row {
   } else {
     const students = taskStudents(u, "assessment", a);
     const allowed = new Set(students.map((s) => s.id));
-    const latest = students.map((s) => latestAttempt(a.id, s.id)).filter(Boolean) as Row[];
+    const byUser = latestAttempts(a.id);
+    const latest = students.map((s) => byUser.get(s.id)).filter(Boolean) as Row[];
     const submitted = latest.filter((t) => !["in_progress", "returned"].includes(t.status) && allowed.has(t.user_id));
     const graded = submitted.filter((t) => t.status === "graded");
     out.stats = {

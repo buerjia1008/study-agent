@@ -1,4 +1,4 @@
-import { all, fail, get, parse, type Row } from "../core/db";
+import { readScope, all, fail, get, parse, type Row } from "../core/db";
 import { accessibleCourses, classAccess, classStudents, isStaff, type User } from "../core/access";
 import { assessmentHandlers } from "./assessments";
 import { homeworkHandlers } from "./homework";
@@ -7,7 +7,7 @@ import { listAnnouncements } from "./community";
 import { learningHandlers } from "./learning";
 import { listFiles } from "./files";
 import {
-  avg, canSeeTask, courseIds, directCourseStudents, marks, round, taskStudents, teachingClasses, uniq, type Handlers,
+  avg, canSeeTask, groupBy, latestAttempts, courseIds, directCourseStudents, marks, round, taskStudents, teachingClasses, uniq, type Handlers,
 } from "./util";
 
 type Observation = {
@@ -27,36 +27,44 @@ function analytics(u: User, p: Row): Row {
   const observations: Observation[] = [];
   const trend: Row[] = [];
   const studentMap = new Map<string, Row>();
+  const staff = isStaff(u);
 
   const studentsByCourse = new Map<string, Set<string>>();
   for (const cid of cs) {
     let ids: string[];
+    const profiles = new Map<string, Row>();
     if (u.role === "student") ids = [u.id];
     else {
       let classes = teachingClasses(u, cid).map((c) => c.id as string);
       if (selectedClass) classes = classes.filter((id) => id === selectedClass!.id);
-      ids = uniq([
-        ...classStudents(classes).map((s) => s.id as string),
+      const roster = [
+        ...classStudents(classes),
         ...directCourseStudents(cid)
           .filter((s) => !selectedClass || s.class_id === selectedClass.id)
-          .filter((s) => canSeeDirectStudent(u, cid, s))
-          .map((s) => s.id as string),
-      ]);
+          .filter((s) => canSeeDirectStudent(u, cid, s)),
+      ];
+      for (const { id, username, real_name, student_no } of roster) profiles.set(id, { id, username, real_name, student_no });
+      ids = uniq(roster.map((s) => s.id as string));
     }
     studentsByCourse.set(cid, new Set(ids));
     for (const id of ids) {
       if (!studentMap.has(id)) {
-        const s = get("SELECT id,username,real_name,student_no FROM users WHERE id=?", [id]);
+        const s = profiles.get(id) || get("SELECT id,username,real_name,student_no FROM users WHERE id=?", [id]);
         if (s) studentMap.set(id, { ...s, homework_scores: [], assessment_scores: [], homework_total: 0, homework_submitted: 0, assessment_total: 0, assessment_submitted: 0 });
       }
     }
   }
 
-  const addObservations = (courseId: string, userId: string, questions: unknown, results: unknown) => {
-    const qs = parse<Row[]>(questions, []);
+  // Parse each task's question snapshot once instead of once per submission.
+  const indexQuestions = (questions: unknown) => {
+    const m = new Map<unknown, Row>();
+    for (const q of parse<Row[]>(questions, [])) if (!m.has(q.id)) m.set(q.id, q);
+    return m;
+  };
+  const addObservations = (courseId: string, userId: string, qs: Map<unknown, Row>, results: unknown) => {
     for (const r of parse<Row[]>(results, [])) {
       if (r.correct == null) continue;
-      const q = qs.find((x) => x.id === r.question_id);
+      const q = qs.get(r.question_id);
       if (!q) continue;
       observations.push({
         course_id: courseId,
@@ -83,13 +91,17 @@ function analytics(u: User, p: Row): Row {
         targetClasses = targetClasses.filter((c) => allowed.has(c));
       }
       if (selectedClass) targetClasses = targetClasses.filter((c) => c === selectedClass!.id);
-      let targets = uniq(taskStudents(u, "homework", h).map((s) => s.id as string));
+      // For students canSeeTask has already proven membership, so skip loading the whole roster.
+      let targets = u.role === "student" ? [u.id] : uniq(taskStudents(u, "homework", h).map((s) => s.id as string));
       if (selectedClass) {
         const members = new Set(studentsByCourse.get(h.course_id) || []);
         targets = targets.filter((id) => members.has(id));
       }
       if (u.role === "student") targets = targets.filter((id) => id === u.id);
-      const subs = new Map(all("SELECT * FROM submissions WHERE homework_id=?", [h.id]).map((s) => [s.user_id, s]));
+      const subs = new Map((u.role === "student"
+        ? all("SELECT * FROM submissions WHERE homework_id=? AND user_id=?", [h.id, u.id])
+        : all("SELECT * FROM submissions WHERE homework_id=?", [h.id])).map((s) => [s.user_id, s]));
+      const qs = indexQuestions(h.questions_json);
       const scores: number[] = [];
       for (const sid of targets) {
         homeworkTotal++;
@@ -101,7 +113,7 @@ function analytics(u: User, p: Row): Row {
           homeworkSubmitted++;
           if (st) st.homework_submitted++;
         }
-        const included = isStaff(u)
+        const included = staff
           ? s.status === "graded"
           : Boolean(s.released_at) && s.status === "graded";
         if (included && s.score != null) {
@@ -112,8 +124,7 @@ function analytics(u: User, p: Row): Row {
           st?.homework_scores.push(score);
         }
         if (included) {
-          const qs = parse<Row[]>(h.questions_json, []);
-          if (qs.length) addObservations(h.course_id, sid, qs, resultsOf(readGrading("homework", h, s)));
+          if (qs.size) addObservations(h.course_id, sid, qs, resultsOf(readGrading("homework", h, s)));
         }
       }
       if (scores.length)
@@ -146,8 +157,12 @@ function analytics(u: User, p: Row): Row {
       }
       const scores: number[] = [];
       let lastDate = a.created_at;
+      if (!targets.length) continue;
+      const latest = latestAttempts(a.id, "*", u.role === "student" ? u.id : undefined);
+      const self = isSelfAssessment(a);
+      const qs = indexQuestions(a.questions_json);
       for (const sid of targets) {
-        const t = get("SELECT * FROM attempts WHERE assessment_id=? AND user_id=? ORDER BY started_at DESC,rowid DESC LIMIT 1", [a.id, sid]);
+        const t = latest.get(sid);
         const st = studentMap.get(sid);
         if (a.kind !== "practice") {
           assessmentTotal++;
@@ -158,10 +173,9 @@ function analytics(u: User, p: Row): Row {
           assessmentSubmitted++;
           if (st) st.assessment_submitted++;
         }
-        const self = isSelfAssessment(a);
         if (u.role === "student" && !self && !t.released_at) continue;
         if (!self && !t.reviewed_at && !t.released_at) continue;
-        addObservations(a.course_id, sid, a.questions_json, self ? t.results_json : resultsOf(readGrading("assessment", a, t)));
+        addObservations(a.course_id, sid, qs, self ? t.results_json : resultsOf(readGrading("assessment", a, t)));
         if (t.status === "graded" && t.score != null) {
           scores.push(Number(t.score));
           assessmentScores.push(Number(t.score));
@@ -228,8 +242,9 @@ function analytics(u: User, p: Row): Row {
     };
   });
 
-  const students = [...studentMap.values()].map((s) => {
-    const obs = observations.filter((o) => o.user_id === s.id);
+  const byUser = groupBy(observations, (o) => o.user_id);
+  const students = (staff ? [...studentMap.values()] : []).map((s) => {
+    const obs = byUser.get(s.id) || [];
     const { homework_scores, assessment_scores, ...rest } = s;
     return {
       ...rest,
@@ -242,8 +257,8 @@ function analytics(u: User, p: Row): Row {
 
   const wrongCount = cs.length && studentMap.size
     ? all(
-        `SELECT user_id,course_id FROM wrong_questions WHERE mastered=0 AND course_id IN (${marks(cs)})`,
-        cs,
+        `SELECT user_id,course_id FROM wrong_questions WHERE mastered=0 AND course_id IN (${marks(cs)})${u.role === "student" ? " AND user_id=?" : ""}`,
+        u.role === "student" ? [...cs, u.id] : cs,
       ).filter((w) => studentsByCourse.get(w.course_id)?.has(w.user_id)).length
     : 0;
 
@@ -269,7 +284,7 @@ function analytics(u: User, p: Row): Row {
     trend: trend.sort((a, b) => String(a.date).localeCompare(String(b.date))),
     weak,
   };
-  if (isStaff(u)) out.students = students;
+  if (staff) out.students = students;
   return out;
 }
 
@@ -291,9 +306,11 @@ function canSeeDirectStudent(u: User, courseId: string, s: Row): boolean {
 export const analyticsHandlers: Handlers = {
   "analytics.get": (u, p) => analytics(u, p),
   "dashboard.get": async (u, p) => {
-    const courses = accessibleCourses(u).map((c) => courseCard(u, c));
-    const homework: Row[] = await homeworkHandlers["homework.list"](u, {});
-    const assessments: Row[] = await assessmentHandlers["assessments.list"](u, {});
+    const [courses, homework, assessments] = readScope(() => [
+      accessibleCourses(u).map((c) => courseCard(u, c)),
+      homeworkHandlers["homework.list"](u, {}) as Row[],
+      assessmentHandlers["assessments.list"](u, {}) as Row[],
+    ]);
     const files = listFiles(u, {});
     const recent = files
       .filter((f) => f.read_at)
@@ -302,6 +319,7 @@ export const analyticsHandlers: Handlers = {
     const events = await learningHandlers["events.list"](u, {});
     const cs = courses.map((c) => c.id);
 
+    const visibleStudents = new Map<string, Set<string>>();
     let activity: Row[];
     if (u.role === "student") {
       activity = all(
@@ -310,7 +328,6 @@ export const analyticsHandlers: Handlers = {
         [u.id],
       );
     } else {
-      const visibleStudents = new Map<string, Set<string>>();
       for (const c of cs) visibleStudents.set(c, new Set([
         ...classStudents(teachingClasses(u, c).map((x) => x.id)).map((s) => s.id),
         ...directCourseStudents(c).filter((s) => canSeeDirectStudent(u, c, s)).map((s) => s.id),
@@ -342,10 +359,7 @@ export const analyticsHandlers: Handlers = {
         ]
       : [];
     const studentCount = isStaff(u)
-      ? uniq(cs.flatMap((c) => [
-          ...classStudents(teachingClasses(u, c).map((x) => x.id)).map((s) => s.id),
-          ...directCourseStudents(c).filter((s) => canSeeDirectStudent(u, c, s)).map((s) => s.id),
-        ])).length
+      ? uniq(cs.flatMap((c) => [...(visibleStudents.get(c) || [])])).length
       : 0;
 
     homework.sort((a, b) => {
