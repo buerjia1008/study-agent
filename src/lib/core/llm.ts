@@ -1,3 +1,5 @@
+import { acquire } from "./limiter";
+
 export type LLMMessage = {
   role: "system" | "user" | "assistant" | "tool";
   content: any;
@@ -76,7 +78,19 @@ export async function completeJSON<T = any>(system: string, user: string, opts: 
   return extractJSON<T>(text);
 }
 
-export async function streamChat(
+export async function streamChat(messages: LLMMessage[], opts: StreamOpts = {}): Promise<StreamResult> {
+  const release = await acquire("llm", Number(process.env.LLM_MAX_CONCURRENCY || 24), opts.signal);
+  try {
+    return await streamChatNow(messages, opts);
+  } finally {
+    release();
+  }
+}
+
+type StreamOpts = NonNullable<Parameters<typeof streamChatNow>[1]>;
+type StreamResult = Awaited<ReturnType<typeof streamChatNow>>;
+
+async function streamChatNow(
   messages: LLMMessage[],
   opts: {
     tools?: any[];

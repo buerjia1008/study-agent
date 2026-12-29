@@ -1,5 +1,5 @@
 import fs from "node:fs";
-import { all, fail, get, insert, now, parse, run as dbRun, tx, uid, type Row } from "@/lib/core/db";
+import { all, fail, get, insert, now, parse, readScope, run as dbRun, tx, uid, type Row } from "@/lib/core/db";
 import { accessibleCourses, logActivity, resolveCourse, userById, type User } from "@/lib/core/access";
 import { buildTurnSnapshot, CardCollector, type TurnSnapshot } from "./cards";
 import type { ActionCard } from "./card-types";
@@ -11,6 +11,7 @@ import { callMcpTool, discoverTools, validateFormValues, type DiscoveredTool } f
 import { abortable } from "./network";
 import { specialists, systemPrompt, type Specialist } from "./prompts";
 import { getTool } from "./registry";
+import { hiddenGroups, routeTools, routingEnabled } from "./tool-router";
 import { canUse } from "./schema";
 import { bounded, clip, deleteConversation, errorMessage, initAgentStore, ownedConversation, readMessages, saveMessage } from "./store";
 import { InteractionCancelled, type AgentEvent, type Citation, type FormField, type QuizParams, type ToolContext } from "./types";
@@ -45,6 +46,7 @@ type RunState = {
   persistTimer?: ReturnType<typeof setTimeout>;
   interactionQueue: Promise<void>;
   done: Promise<void>;
+  usage: { model_calls: number; prompt_tokens: number; completion_tokens: number; cached_tokens: number; tools_available: number; tools_exposed: number; tool_expansions: number };
 };
 
 const g = globalThis as typeof globalThis & { __studyAgentRuns?: Map<string, RunState> };
@@ -85,9 +87,13 @@ function emit(r: RunState, input: Omit<AgentEvent, "id"> & { id?: string }): str
   for (const l of r.listeners) {
     try { l(event); } catch { r.listeners.delete(l); }
   }
-  if (typeof event.delta === "string") {
+  // Live subscribers read from memory; checkpoints are coalesced unless the event must survive a crash.
+  const immediate = process.env.AGENT_PERSIST === "eager"
+    ? typeof event.delta !== "string"
+    : event.status === "waiting" || ["start", "done", "error", "approval", "form", "artifact"].includes(event.type);
+  if (!immediate) {
     if (!r.persistTimer) {
-      r.persistTimer = setTimeout(() => persist(r), 700);
+      r.persistTimer = setTimeout(() => persist(r), 500);
       r.persistTimer.unref?.();
     }
   } else {
@@ -402,6 +408,7 @@ export function startChat(user: User, input: ChatInput, base: string): ReadableS
   if (existing && isRunning(existing.id)) return fail("该会话正在执行任务，请等待完成或先停止", 409);
   const activeForUser = [...runs.values()].filter((r) => r.user.id === user.id && !r.finished).length;
   if (activeForUser >= 4) return fail("同时运行的任务过多，请等待其他任务完成", 429);
+  if (runs.size >= Number(process.env.AGENT_MAX_RUNS || 100)) return fail("当前使用助手的人数较多，请稍后再试", 429);
 
   // Every conversation is global. Legacy course_id values are ignored.
   const courseId: string | null = null;
@@ -448,6 +455,7 @@ export function startChat(user: User, input: ChatInput, base: string): ReadableS
     controller: new AbortController(), events: new Map(), listeners: new Set(), pending: new Map(),
     citations: [], citationId: uid("ev"), finished: false, deleted: false, finalContent: "",
     interactionQueue: Promise.resolve(), done: Promise.resolve(),
+    usage: { model_calls: 0, prompt_tokens: 0, completion_tokens: 0, cached_tokens: 0, tools_available: 0, tools_exposed: 0, tool_expansions: 0 },
   };
   runs.set(conversationId, r);
 
@@ -492,7 +500,7 @@ export function startChat(user: User, input: ChatInput, base: string): ReadableS
       r.finalContent = currentContent(r);
       emit(r, {
         type: "done", status: finalStatus === "done" ? "done" : finalStatus === "cancelled" ? "cancelled" : "error",
-        data: { conversation_id: conversationId, message_id: messageId },
+        data: { conversation_id: conversationId, message_id: messageId, usage: r.usage },
       });
       persist(r);
       try {
@@ -593,7 +601,7 @@ async function executeRun(r: RunState, input: ChatInput, courseId: string | null
     : "无"));
   let snapshot: TurnSnapshot | undefined;
   try {
-    snapshot = await buildTurnSnapshot(userById(user.id) || user, input.message || "");
+    snapshot = await readScope(() => buildTurnSnapshot(userById(user.id) || user, input.message || ""));
     contextParts.push(snapshot.text);
   } catch (e) {
     console.error("读取智能体平台动态失败：", errorMessage(e));
@@ -646,6 +654,7 @@ async function executeRun(r: RunState, input: ChatInput, courseId: string | null
   };
 
   const ctx = input.context || {};
+  const ctx0 = ctx;
   if (ctx.file_id) await addFile(fileAccess(user, ctx.file_id), `当前打开的文件${ctx.page ? `，第 ${ctx.page} 页` : ""}`, ctx.page, 5000);
   if (ctx.selection) untrusted.push(`用户选中的内容：\n${clip(String(ctx.selection), 5000)}`);
   if (ctx.web_page_id) {
@@ -757,12 +766,33 @@ async function executeRun(r: RunState, input: ChatInput, courseId: string | null
       const def = getTool(t.name);
       return def && canUse(def, user.role) && (!allowed || allowed.has(t.name));
     });
-    const llmTools = [
-      ...toolsForScope.map((t: DiscoveredTool) => fn(t.name, t.description || "", t.inputSchema)),
-      planTool,
-      askTool,
-      ...(!scope.specialist ? [delegateTool] : []),
-    ];
+    const routed = !scope.specialist && routingEnabled();
+    const routable = toolsForScope.map((t) => ({ ...t, title: t.title || getTool(t.name)?.title }));
+    const recent = history.slice(-4);
+    let active = routed
+      ? routeTools(routable, [input.message || "", ctx0.selection || "", ...recent.filter((m) => m.role === "user").map((m) => m.content)].join("\n"), {
+          web: input.mode === "research" || Boolean(ctx0.web_page_id),
+          prior: recent.flatMap((m) => m.events.filter((e) => e.type === "tool").map((e) => String(e.data?.name || ""))),
+        })
+      : new Set(toolsForScope.map((t) => t.name));
+    const buildTools = () => {
+      const hidden = routed ? hiddenGroups(routable, active) : [];
+      return [
+        ...toolsForScope.filter((t) => active.has(t.name)).map((t: DiscoveredTool) => fn(t.name, t.description || "", t.inputSchema)),
+        planTool,
+        askTool,
+        ...(!scope.specialist ? [delegateTool] : []),
+        ...(hidden.length ? [fn("load_tools",
+          "当前只加载了与本轮请求最相关的工具。如果需要的功能不在可用工具中，必须先调用本工具加载对应分组，不要凭空回答，也不要说无法完成。可加载：" +
+          hidden.map((h) => h.key + "=" + h.label + "（" + h.tools.slice(0, 4).map((t) => getTool(t)?.title || t).join("、") + "）").join("；"),
+          { type: "object", properties: { groups: { type: "array", items: { type: "string", enum: [...hidden.map((h) => h.key), "all"] } } }, required: ["groups"] })] : []),
+      ];
+    };
+    let llmTools = buildTools();
+    if (!scope.specialist) {
+      r.usage.tools_available = toolsForScope.length;
+      r.usage.tools_exposed = active.size;
+    }
     let lastText = "";
     let repeated = "";
     let repeatCount = 0;
@@ -776,6 +806,16 @@ async function executeRun(r: RunState, input: ChatInput, courseId: string | null
         if (!args || typeof args !== "object" || Array.isArray(args)) throw new Error("参数必须是 JSON 对象");
       } catch (e) {
         return JSON.stringify({ error: `工具参数不是有效的 JSON：${errorMessage(e)}` });
+      }
+
+      if (name === "load_tools" && routed) {
+        const wanted: string[] = Array.isArray(args.groups) ? args.groups.map(String) : [];
+        const groups = hiddenGroups(routable, active).filter((h) => wanted.includes(h.key));
+        const added = groups.length ? [...new Set(groups.flatMap((h) => h.tools))] : toolsForScope.map((t) => t.name).filter((t) => !active.has(t));
+        active = new Set([...active, ...added]);
+        r.usage.tool_expansions++;
+        llmTools = buildTools();
+        return JSON.stringify({ loaded: added });
       }
 
       if (name === "update_plan") {
@@ -841,6 +881,10 @@ async function executeRun(r: RunState, input: ChatInput, courseId: string | null
       try {
         if (!def) return fail(`未知工具：${name}`);
         if (!toolsForScope.some((t) => t.name === name)) return fail("当前助手或用户无权使用此工具", 403);
+        if (!active.has(name)) {
+          active = new Set([...active, name]);
+          llmTools = buildTools();
+        }
         const fresh = userById(user.id);
         if (!fresh) return fail("用户不存在", 401);
         const result = await abortable(callMcpTool({ ...ctx, user: fresh }, r.base, name, args, () => {
@@ -929,6 +973,7 @@ async function executeRun(r: RunState, input: ChatInput, courseId: string | null
         while (i < calls.length) {
           signal.throwIfAborted();
           const parallel = (c: ToolCall) => {
+            if (process.env.AGENT_PARALLEL_TOOLS === "0") return false;
             if (c.function.name === "delegate_task") return true;
             const d = getTool(c.function.name);
             return Boolean(d && !d.write);
@@ -1069,6 +1114,10 @@ async function modelTurn(r: RunState, scope: AgentScope, messages: LLMMessage[],
         },
       }), signal);
       endReasoning();
+      r.usage.model_calls++;
+      r.usage.prompt_tokens += Number(result.usage?.prompt_tokens || 0);
+      r.usage.completion_tokens += Number(result.usage?.completion_tokens || 0);
+      r.usage.cached_tokens += Number(result.usage?.prompt_tokens_details?.cached_tokens || 0);
       if (textId) scoped({ id: textId, type: "text", status: "done" });
       if (!textId && result.content) {
         textId = scoped({ type: "text", status: "done", content: result.content });
@@ -1088,7 +1137,8 @@ async function modelTurn(r: RunState, scope: AgentScope, messages: LLMMessage[],
       const transient = /HTTP (429|500|502|503|504)|fetch failed|ECONNRESET|ETIMEDOUT|socket|network/i.test(msg);
       if (transient && attempt < 2 && !textId) {
         status(r, "模型连接暂时失败，正在重试。", scope.parentId);
-        await abortable(new Promise((resolve) => setTimeout(resolve, 800 * (attempt + 1))), signal);
+        // Exponential backoff with jitter avoids synchronized retries against the gateway.
+        await abortable(new Promise((resolve) => setTimeout(resolve, 800 * 2 ** attempt + Math.random() * 400)), signal);
         continue;
       }
       throw e;

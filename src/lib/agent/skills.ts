@@ -12,8 +12,16 @@ export type Skill = {
   content: string;
 };
 
+// Skill files change only with deployments or edits; a short cache avoids disk reads on every turn.
+let cache: { root: string; at: number; skills: Skill[] } | undefined;
 export function listSkills(role: string): Skill[] {
   const root = path.join(process.cwd(), "skills");
+  const ttl = 30000;
+  if (!cache || cache.root !== root || Date.now() - cache.at >= ttl) cache = { root, at: Date.now(), skills: readSkills(root) };
+  return cache.skills.filter((s) => s.roles.includes(role));
+}
+
+function readSkills(root: string): Skill[] {
   if (!fs.existsSync(root)) return [];
   const out: Skill[] = [];
   for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
@@ -29,7 +37,6 @@ export function listSkills(role: string): Skill[] {
       if (i > 0) meta[line.slice(0, i).trim()] = line.slice(i + 1).trim();
     }
     const roles = (meta.roles || "").split(",").map((s) => s.trim()).filter(Boolean);
-    if (!roles.includes(role)) continue;
     out.push({
       name: meta.name || entry.name,
       title: meta.title || entry.name,

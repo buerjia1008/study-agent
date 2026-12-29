@@ -3,6 +3,27 @@ import { courseAccess, type User } from "../core/access";
 import { embed, embeddingsAvailable } from "../core/llm";
 import { fileAccess, searchableFiles } from "./file-access";
 import { hash, tokenize } from "./util";
+import {
+  cleanQuery, cleanTokens, crossEncode, crossEncoderAvailable, describePassage, listwiseRank, proximity,
+  type PassageInfo, type RagConfig,
+} from "./rag-rank";
+
+/** Defaults chosen on the development split of the retrieval benchmark. */
+export const RAG_DEFAULT: Required<RagConfig> = {
+  legacy: false, lexical: true, dense: true, clean: true, title: 0.35, b: 0.75,
+  denseWeight: 0.35, rankWeight: 0.3, rerank: "auto", margin: 0.05, rerankTop: 40,
+  coverage: 0.2, proximity: 0.1, neighbor: 0.1, quality: 0.05, diversify: true,
+};
+export const RAG_VARIANTS: Record<string, RagConfig> = {
+  baseline: { legacy: true },
+  bm25: { dense: false, rerank: "none" },
+  bm25_rerank: { dense: false, rerank: "feature" },
+  dense: { lexical: false, rerank: "none" },
+  hybrid: { rerank: "none" },
+  hybrid_rerank: { rerank: "feature" },
+  cascade_rerank: { rerank: "cascade" },
+  llm_rerank: { rerank: "llm" },
+};
 
 export type Unit = { loc: string; text: string };
 export type SearchHit = {
@@ -28,13 +49,29 @@ type Chunk = {
   tf: Map<string, number>;
   len: number;
   vector?: Float32Array;
+  idx: number;
+  pos: number;
+  ctf?: Map<string, number>;
+  clen?: number;
+  info?: PassageInfo;
+  glossary?: boolean;
 };
+const isGlossary = (text: string) => {
+  const latin = (text.match(/[A-Za-z]{4,}/g) || []).length;
+  return /中英文对照|重要术语|名词索引|主题索引/.test(text) || (latin > 25 && /[\u4e00-\u9fff]/.test(text) && latin > text.length / 30);
+};
+function counts(tokens: string[]) {
+  const into = new Map<string, number>();
+  for (const t of tokens) into.set(t, (into.get(t) || 0) + 1);
+  return into;
+}
 type Index = {
   version: string;
   chunks: Chunk[];
   byId: Map<string, Chunk>;
   byFile: Map<string, Chunk[]>;
   postings: Map<string, number[]>;
+  cpostings?: Map<string, number[]>;
 };
 
 const g = globalThis as unknown as {
@@ -44,6 +81,8 @@ const g = globalThis as unknown as {
     running?: boolean;
     retryAfter?: number;
     queries: Map<string, Float32Array>;
+    inflight?: Map<string, Promise<Float32Array>>;
+    downUntil?: number;
   };
 };
 const state: NonNullable<typeof g.__platformRag> = (g.__platformRag ||= { queries: new Map() });
@@ -181,6 +220,8 @@ function loadIndex(): Index {
       tf,
       len,
       vector: decodeVector(r.embedding),
+      idx: index.chunks.length,
+      pos: index.byFile.get(r.file_id)?.length || 0,
     };
     const idx = index.chunks.length;
     index.chunks.push(c);
@@ -243,25 +284,50 @@ async function embedPending(): Promise<void> {
 }
 
 async function queryVector(query: string, signal?: AbortSignal): Promise<Float32Array> {
+  signal?.throwIfAborted();
   const key = hash(`${process.env.EMBEDDING_MODEL || ""}:${query}`);
   const cached = state.queries.get(key);
-  if (cached) return cached;
-  const timeout = AbortSignal.timeout(8000);
-  const combined = signal ? AbortSignal.any([signal, timeout]) : timeout;
-  const [v] = await embed([query], combined);
-  if (!v?.length) throw new Error("向量模型返回空结果");
-  const out = normalizeVector(v);
-  if (state.queries.size > 200) {
-    const first = state.queries.keys().next().value;
-    if (first) state.queries.delete(first);
+  if (cached) {
+    state.queries.delete(key); // refresh LRU order
+    state.queries.set(key, cached);
+    return cached;
   }
-  state.queries.set(key, out);
-  return out;
+  // Short circuit breaker: fall back to BM25 immediately while the embedding service is down.
+  if ((state.downUntil || 0) > Date.now()) throw new Error("向量服务冷却中");
+  // Concurrent identical queries share one embedding request.
+  const inflight = (state.inflight ||= new Map());
+  let pending = inflight.get(key);
+  if (!pending) {
+    pending = embed([query], AbortSignal.timeout(8000)).then(([v]) => {
+      if (!v?.length) throw new Error("向量模型返回空结果");
+      const out = normalizeVector(v);
+      if (state.queries.size >= 1000) state.queries.delete(state.queries.keys().next().value!);
+      state.queries.set(key, out);
+      state.downUntil = 0;
+      return out;
+    }, (e) => {
+      state.downUntil = Date.now() + Number(process.env.EMBEDDING_COOLDOWN_MS ?? 10000);
+      throw e;
+    }).finally(() => inflight.delete(key));
+    inflight.set(key, pending);
+  }
+  if (!signal) return pending;
+  let abort!: () => void;
+  const aborted = new Promise<never>((_, reject) => {
+    abort = () => reject(signal.reason);
+    signal.addEventListener("abort", abort, { once: true });
+  });
+  pending.catch(() => {});
+  try {
+    return await Promise.race([pending, aborted]);
+  } finally {
+    signal.removeEventListener("abort", abort);
+  }
 }
 
 export async function searchKnowledge(
   user: User,
-  opts: { query: string; courseId?: string | null; fileIds?: string[]; limit?: number; signal?: AbortSignal },
+  opts: { query: string; courseId?: string | null; fileIds?: string[]; limit?: number; signal?: AbortSignal; deep?: boolean; config?: RagConfig },
 ): Promise<{ hits: SearchHit[]; mode: string; warnings: string[] }> {
   const query = String(opts?.query || "").trim().slice(0, 2000);
   if (!query) return fail("请输入检索内容");
@@ -277,6 +343,11 @@ export async function searchKnowledge(
   if (!files.length) return { hits: [], mode: "bm25", warnings };
   const fileMap = new Map(files.map((f) => [f.id, f]));
   const index = loadIndex();
+  let envMode = process.env.RERANK_MODE as RagConfig["rerank"] | undefined;
+  // Slow LLM reranking is reserved for agent calls; interactive search stays on the fast path.
+  if ((envMode === "llm" || envMode === "cascade") && !opts.deep) envMode = undefined;
+  const cfg = { ...RAG_DEFAULT, ...(envMode ? { rerank: envMode } : {}), ...(process.env.RAG_PIPELINE === "legacy" ? { legacy: true } : {}), ...opts.config };
+  if (!cfg.legacy) return searchModern(query, limit, fileMap, index, warnings, cfg, opts.signal);
   const allowed = new Set<number>();
   const allowedChunks: Chunk[] = [];
   index.chunks.forEach((c, i) => {
@@ -396,12 +467,249 @@ export async function searchKnowledge(
     take(e, false);
   }
 
+  return { hits: toHits(selected, index, fileMap), mode, warnings };
+}
+
+type Ranked = [number, { score: number; methods: string[] }];
+
+/** Build the cleaned term statistics lazily, once per index version. */
+function ensureClean(index: Index): Map<string, number[]> {
+  if (index.cpostings) return index.cpostings;
+  const postings = new Map<string, number[]>();
+  for (const c of index.chunks) {
+    const tokens = cleanTokens(c.text);
+    c.ctf = counts(tokens);
+    c.clen = tokens.length;
+    for (const t of c.ctf.keys()) {
+      const p = postings.get(t);
+      if (p) p.push(c.idx);
+      else postings.set(t, [c.idx]);
+    }
+  }
+  return (index.cpostings = postings);
+}
+
+async function searchModern(
+  query: string, limit: number, fileMap: Map<string, Row>, index: Index, warnings: string[],
+  cfg: Required<RagConfig>, signal?: AbortSignal,
+): Promise<{ hits: SearchHit[]; mode: string; warnings: string[] }> {
+  const { chunks } = index;
+  const total = chunks.length;
+  const allowed = new Uint8Array(total);
+  const postings = cfg.clean ? ensureClean(index) : index.postings;
+  const tfOf = (c: Chunk) => (cfg.clean ? c.ctf! : c.tf);
+  const lenOf = (c: Chunk) => (cfg.clean ? c.clen! : c.len);
+
+  let N = 0, sumLen = 0, embedded = 0;
+  const members: Chunk[] = [];
+  const files: string[] = [];
+  for (const id of fileMap.keys()) {
+    const list = index.byFile.get(id);
+    if (!list) continue;
+    files.push(id);
+    for (const c of list) { allowed[c.idx] = 1; members.push(c); N++; sumLen += lenOf(c); if (c.vector) embedded++; }
+  }
+  if (!N) return { hits: [], mode: "bm25", warnings };
+  const avgLen = sumLen / N || 1;
+
+  // Start the network-bound embedding before spending CPU on lexical scoring.
+  let mode = "bm25";
+  let vectorP: Promise<Float32Array | null> | null = null;
+  if (cfg.dense && embeddingsAvailable()) {
+    if (embedded < N) scheduleEmbedding();
+    if (embedded > 0) vectorP = queryVector(query, signal).catch((e) => {
+      if (signal?.aborted) throw e;
+      warnings.push("语义检索暂时不可用，已使用关键词检索。");
+      return null;
+    });
+    else warnings.push("语义索引正在后台建立，当前使用关键词检索。");
+  }
+  vectorP?.catch(() => {});
+
+  const q2 = cfg.clean ? cleanQuery(query) : query;
+  const terms = [...new Set(cfg.clean ? cleanTokens(q2) : tokenize(query))];
+  const lex = new Float64Array(total);
+  const idf = new Map<string, number>();
+  let idfSum = 0;
+  for (const term of terms) {
+    const posting = postings.get(term);
+    if (!posting) continue;
+    let df = 0;
+    for (const i of posting) df += allowed[i];
+    if (!df) continue;
+    const w = Math.log(1 + (N - df + 0.5) / (df + 0.5));
+    idf.set(term, w);
+    idfSum += w;
+    if (!cfg.lexical) continue;
+    for (const i of posting) {
+      if (!allowed[i]) continue;
+      const c = chunks[i];
+      const tf = tfOf(c).get(term) || 0;
+      lex[i] += w * ((tf * 2.2) / (tf + 1.2 * (1 - cfg.b + (cfg.b * lenOf(c)) / avgLen)));
+    }
+  }
+  let lexList: [number, number][] = [];
+  let lexMax = 0;
+  if (cfg.lexical) {
+    for (const id of files) {
+      const title = String(fileMap.get(id)!.title).toLowerCase();
+      const matches = terms.reduce((n, t) => n + (title.includes(t) ? 1 : 0), 0);
+      const boost = 1 + (cfg.title * matches) / Math.max(1, terms.length);
+      for (const c of index.byFile.get(id)!) if (lex[c.idx] > 0) {
+        lex[c.idx] *= boost;
+        lexList.push([c.idx, lex[c.idx]]);
+        if (lex[c.idx] > lexMax) lexMax = lex[c.idx];
+      }
+    }
+    lexList = lexList.sort((a, b) => b[1] - a[1]).slice(0, 100);
+  }
+
+  let denList: [number, number][] = [];
+  const den = new Float64Array(total);
+  let dMax = 0, dFloor = 0;
+  const qv = vectorP ? await vectorP : null;
+  if (qv) {
+    for (const c of members) if (c.vector) {
+      const s = (den[c.idx] = dot(qv, c.vector));
+      if (s > 0.15) denList.push([c.idx, s]);
+    }
+    denList = denList.sort((a, b) => b[1] - a[1]).slice(0, 100);
+    dMax = denList[0]?.[1] || 0;
+    // Anchor on the tail so that absolute cosine offsets of the embedding model cancel out.
+    dFloor = Math.min(dMax - 0.05, (denList[denList.length - 1]?.[1] || 0) - (denList.length < 100 ? 0.1 : 0));
+    mode = "hybrid";
+    if (embedded < N) warnings.push("部分资料仍在建立语义索引，当前检索同时使用关键词匹配。");
+  }
+
+  // Score-aware fusion: every candidate gets both normalised scores, even if only one retriever found it.
+  const rankL = new Map(lexList.map(([i], r) => [i, r]));
+  const rankD = new Map(denList.map(([i], r) => [i, r]));
+  const cand = new Set([...rankL.keys(), ...rankD.keys()]);
+  const dw = !denList.length ? 0 : !cfg.lexical ? 1 : cfg.denseWeight;
+  const nl = (i: number) => (lexMax ? lex[i] / lexMax : 0);
+  const nd = (i: number) => (denList.length && chunks[i].vector ? Math.max(0, (den[i] - dFloor) / (dMax - dFloor)) : 0);
+  const rr = (m: Map<number, number>, i: number) => (m.has(i) ? 61 / (61 + m.get(i)!) : 0);
+  const fused = new Map<number, number>();
+  for (const i of cand) {
+    if (denList.length && !chunks[i].vector) den[i] = dFloor + (dMax - dFloor) * nl(i) * 0.8;
+    const score = (1 - dw) * nl(i) + dw * nd(i);
+    const rank = (1 - dw) * rr(rankL, i) + dw * rr(rankD, i);
+    fused.set(i, (1 - cfg.rankWeight) * score + cfg.rankWeight * rank);
+  }
+  let order = [...fused.entries()].sort((a, b) => b[1] - a[1]);
+  const methods = new Map<number, string[]>();
+  for (const [i] of order) methods.set(i, [...(rankL.has(i) ? ["bm25"] : []), ...(rankD.has(i) ? ["vector"] : [])]);
+
+  const stage = cfg.rerank === "auto" ? (crossEncoderAvailable() ? "cross" : "feature") : cfg.rerank;
+  if (stage === "none" && !/索引|术语|目录|对照表/.test(query)) {
+    for (const o of order) if ((chunks[o[0]].glossary ??= isGlossary(chunks[o[0]].text))) o[1] *= 0.65;
+    order.sort((a, b) => b[1] - a[1]);
+  }
+  if (stage !== "none" && order.length) {
+    const top = order.slice(0, cfg.rerankTop);
+    const wantsIndex = /索引|术语|目录|对照|第几章|章节/.test(query);
+    const reranked = top.map(([i, base]) => {
+      const c = chunks[i];
+      const info = (c.info ||= describePassage(c.text, (c.glossary ??= isGlossary(c.text))));
+      const tf = tfOf(c);
+      let cov = 0;
+      for (const [t, w] of idf) if (tf.has(t)) cov += w;
+      cov = idfSum ? cov / idfSum : 0;
+      const sib = index.byFile.get(c.file_id)!;
+      const nb = [sib[c.pos - 1], sib[c.pos + 1]].filter(Boolean).map((x) => fused.get(x.idx) || 0);
+      // Short slides carry little context of their own, so neighbouring support counts for more.
+      const support = nb.length ? Math.max(...nb) * (info.info < 200 ? 1 : 0.5) : 0;
+      let quality = 0;
+      if (!wantsIndex) {
+        if (info.glossary) quality -= 1;
+        if (info.toc) quality -= 1;
+      }
+      const s = base + cfg.coverage * cov + cfg.proximity * proximity(q2, info.compact) +
+        cfg.neighbor * support + cfg.quality * quality;
+      methods.get(i)!.push("rerank");
+      return [i, s] as [number, number];
+    }).sort((a, b) => b[1] - a[1]);
+    const rest = order.slice(cfg.rerankTop);
+    const low = reranked[reranked.length - 1][1];
+    if (rest.length && rest[0][1] > low) { const shift = rest[0][1] - low + 0.001; for (const r of rest) r[1] -= shift; }
+    order = [...reranked, ...rest];
+
+    // Cascade: spend an LLM call only on ambiguous queries.
+    const ambiguous = stage === "cascade" && order.length > 1 && order[0][1] - order[1][1] < cfg.margin;
+    if (stage === "cross" || stage === "llm" || ambiguous) {
+      const k = Math.min(order.length, stage === "cross" ? 20 : 10);
+      const head = order.slice(0, k);
+      const docs = head.map(([i]) => `${fileMap.get(chunks[i].file_id)!.title}：${chunks[i].text}`);
+      try {
+        let idx: number[];
+        if (stage === "cross") {
+          const sc = await crossEncode(query, docs, signal);
+          const hi = Math.max(...sc), lo = Math.min(...sc);
+          const top0 = head[0][1] || 1;
+          idx = head.map((_, j) => j).sort((a, b) =>
+            (0.7 * (sc[b] - lo) / (hi - lo || 1) + 0.3 * head[b][1] / top0) - (0.7 * (sc[a] - lo) / (hi - lo || 1) + 0.3 * head[a][1] / top0));
+        } else {
+          const r = await listwiseRank(query, docs, signal);
+          const mix = (j: number) => { const p = r.indexOf(j); return 0.7 * (p < 0 ? k + j / k : p) + 0.3 * j; };
+          idx = head.map((_, j) => j).sort((a, b) => mix(a) - mix(b));
+        }
+        // Keep the score profile so that the diversity thresholds stay calibrated.
+        order = [...idx.map((j, p) => [head[j][0], head[p][1]] as [number, number]), ...order.slice(k)];
+        mode += "+rerank";
+      } catch (e) {
+        if (signal?.aborted) throw e;
+        warnings.push("重排模型暂时不可用，已使用本地特征重排。");
+      }
+    }
+  }
+
+  const minS = Math.min(0, ...order.map((o) => o[1]));
+  const ranked: Ranked[] = order.map(([i, s]) => [i, { score: s - minS, methods: methods.get(i)! }]);
+  const selected: Ranked[] = [];
+  const perFile = new Map<string, number>();
+  const seen = new Set<string>();
+  const chosen = new Set<Ranked>();
+  const cap = limit <= 3 ? 2 : Math.max(3, Math.ceil(limit / 2));
+  const best = ranked[0]?.[1].score || 0;
+  const take = (e: Ranked) => {
+    const c = chunks[e[0]];
+    const fp = c.text.replace(/\s+/g, "");
+    if (seen.has(fp)) return;
+    selected.push(e);
+    seen.add(fp);
+    perFile.set(c.file_id, (perFile.get(c.file_id) || 0) + 1);
+  };
+  // MMR-style reranking of the head: mild redundancy penalties keep the top results precise
+  // while letting other documents in when scores are close.
+  const pool = ranked.slice(0, Math.max(limit * 3, 30));
+  while (selected.length < limit) {
+    let pick: Ranked | undefined, top = -Infinity;
+    for (const e of pool) {
+      if (chosen.has(e)) continue;
+      let v = e[1].score;
+      if (v <= top) break;
+      if (cfg.diversify && selected.length >= 2) {
+        const c = chunks[e[0]];
+        if ((perFile.get(c.file_id) || 0) >= cap) v -= best * 0.12;
+        if (selected.some(([j]) => chunks[j].file_id === c.file_id && Math.abs(chunks[j].seq - c.seq) <= 1)) v -= best * 0.06;
+      }
+      if (v > top) { top = v; pick = e; }
+    }
+    if (!pick) break;
+    if (cfg.diversify && selected.length >= 5 && pick[1].score < best * 0.3) break;
+    chosen.add(pick);
+    take(pick);
+  }
+  return { hits: toHits(selected, index, fileMap), mode, warnings };
+}
+
+function toHits(selected: Ranked[], index: Index, fileMap: Map<string, Row>): SearchHit[] {
   const courseNames = new Map<string, string>(all("SELECT id,name FROM courses").map((c: Row) => [c.id, c.name]));
-  const hits = selected.map(([i, info]) => {
+  return selected.map(([i, info]) => {
     const c = index.chunks[i];
     const f = fileMap.get(c.file_id)!;
     const siblings = index.byFile.get(c.file_id) || [];
-    const pos = siblings.findIndex((x) => x.id === c.id);
+    const pos = c.pos;
     const prev = pos > 0 ? siblings[pos - 1] : undefined;
     const next = pos >= 0 ? siblings[pos + 1] : undefined;
     const parts: string[] = [];
@@ -421,5 +729,4 @@ export async function searchKnowledge(
       methods: info.methods,
     };
   });
-  return { hits, mode, warnings };
 }

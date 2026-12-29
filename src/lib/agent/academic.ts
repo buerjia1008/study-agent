@@ -309,6 +309,7 @@ export const academicTools: ToolDef[] = [
     limit: I("返回条数，默认 6", 1, 12),
   }, ["query"], async (ctx, a) => {
     const result = await searchKnowledge(ctx.user, {
+      deep: true,
       query: a.query,
       courseId: courseOf(ctx, a.course_id) || null,
       fileIds: a.file_ids,

@@ -1,4 +1,4 @@
-import { fail } from "@/lib/core/db";
+import { fail, readScope } from "@/lib/core/db";
 import { userById } from "@/lib/core/access";
 import { academicTools } from "./academic";
 import { smartTools } from "./smart";
@@ -53,5 +53,5 @@ export async function executeTool(ctx: ToolContext, name: string, args: any, ser
   }
   if (!canUse(t, current.role)) return fail("当前角色无权使用此工具", 403);
   const validated = validateArgs(t, args);
-  return await t.execute({ ...ctx, user: current }, validated);
+  return await readScope(() => t.execute({ ...ctx, user: current }, validated));
 }
