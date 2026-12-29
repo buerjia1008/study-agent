@@ -13,6 +13,8 @@ data/tmp-*.json
 data/*.db
 data/*.db-*
 eval/last-report.json
+data/eval/
+data/backups/
 
 # runtime
 node_modules/

@@ -2,6 +2,9 @@ import type { NextConfig } from "next";
 
 const nextConfig: NextConfig = {
   serverExternalPackages: [],
+  ...(process.env.STUDY_STANDALONE === "1"
+    ? { output: "standalone" as const, outputFileTracingExcludes: { "*": ["./data/**", "./snapshot/**", "./.env*"] } }
+    : {}),
   agentRules: false,
   allowedDevOrigins: ["127.0.0.1"],
   async redirects() {

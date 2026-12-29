@@ -89,8 +89,14 @@ process.on("exit", () => {
 });
 
 async function main() {
+  const started = Date.now();
   const nextBin = path.join(root, "node_modules", "next", "dist", "bin", "next");
-  if (!fs.existsSync(nextBin)) throw new Error("缺少项目依赖，请先在项目目录运行 npm install。");
+  // Portable bundles ship a prebuilt standalone server instead of the Next CLI.
+  const standalone = path.join(root, "server.js");
+  const portable = fs.existsSync(standalone) && fs.existsSync(path.join(root, "portable.json"));
+  if (portable && fs.existsSync(path.join(root, ".env"))) process.loadEnvFile(path.join(root, ".env"));
+  if (args.includes("--data")) process.env.DATA_DIR = path.resolve(arg("--data"));
+  if (!portable && !fs.existsSync(nextBin)) throw new Error("缺少项目依赖，请先在项目目录运行 npm install。");
 
   const requested = arg("--port") || process.env.STUDY_DESKTOP_PORT;
   let port = requested ? Number(requested) : 3200;
@@ -108,12 +114,15 @@ async function main() {
     if (!found) throw new Error("找不到可用端口");
   }
 
-  const production = !args.includes("--dev") && fs.existsSync(path.join(root, ".next", "BUILD_ID"));
+  const production = portable || (!args.includes("--dev") && fs.existsSync(path.join(root, ".next", "BUILD_ID")));
   const url = `http://localhost:${port}`;
-  console.log(`正在启动智学（${production ? "生产模式" : "开发模式"}）：${url}`);
-  server = spawn(process.execPath, [nextBin, production ? "start" : "dev", "-H", "127.0.0.1", "-p", String(port)], {
+  console.log(`正在启动智学（${portable ? "便携模式" : production ? "生产模式" : "开发模式"}）：${url}`);
+  server = spawn(process.execPath, portable ? [standalone] : [nextBin, production ? "start" : "dev", "-H", "127.0.0.1", "-p", String(port)], {
     cwd: root,
-    env: { ...process.env, PORT: String(port), AGENT_INTERNAL_URL: `http://127.0.0.1:${port}` },
+    env: {
+      ...process.env, PORT: String(port), AGENT_INTERNAL_URL: `http://127.0.0.1:${port}`,
+      ...(portable ? { HOSTNAME: "127.0.0.1", NODE_ENV: "production" } : {}),
+    },
     stdio: ["ignore", "inherit", "inherit"],
     windowsHide: true,
     detached: process.platform !== "win32",
@@ -133,7 +142,7 @@ async function main() {
   let ready = false;
   while (Date.now() < deadline) {
     try {
-      const res = await fetch(`http://127.0.0.1:${port}/api/agent/conversations`, {
+      const res = await fetch(`http://127.0.0.1:${port}/api/health`, {
         signal: AbortSignal.timeout(5000),
         redirect: "manual",
       });
@@ -143,16 +152,18 @@ async function main() {
         break;
       }
     } catch {}
-    await new Promise((r) => setTimeout(r, 700));
+    await new Promise((r) => setTimeout(r, 200));
   }
   if (!ready) throw new Error("启动超时，请查看上方日志。");
 
   if (args.includes("--no-window")) {
-    console.log(`服务已就绪：${url}`);
+    console.log(`服务已就绪：${url}（${Date.now() - started} ms）`);
     return;
   }
 
-  const profile = path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), ".local", "share"), "StudyAgent", "desktop-profile");
+  const profile = portable
+    ? path.join(root, "data", "desktop-profile")
+    : path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), ".local", "share"), "StudyAgent", "desktop-profile");
   fs.mkdirSync(profile, { recursive: true });
   const electron = findElectron();
   if (electron) {
@@ -161,7 +172,10 @@ async function main() {
     windowProcess = spawn(electron, [path.join(desktopDir, "electron.cjs")], { cwd: root, env, stdio: "inherit" });
   } else {
     const browser = findBrowser();
-    if (!browser) throw new Error(`未找到 Microsoft Edge、Google Chrome 或 Electron。可在浏览器中打开 ${url}`);
+    if (!browser) {
+      console.log(`未找到 Edge、Chrome 或 Electron，请在浏览器中打开 ${url}，按 Ctrl+C 停止服务。`);
+      return;
+    }
     windowProcess = spawn(browser, [
       `--app=${url}`,
       `--user-data-dir=${profile}`,
