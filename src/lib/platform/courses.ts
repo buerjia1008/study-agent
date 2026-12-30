@@ -39,6 +39,7 @@ export function courseCard(u: User, c: Row): Row {
     all("SELECT user_id FROM course_members WHERE course_id=? AND role='student' AND status<>'approved'", [c.id]).map((r) => r.user_id),
   );
   const students = uniq(classStudents(classes.map((x) => x.id)).map((s) => s.id)).filter((id) => !excluded.has(id));
+  const studentIds = new Set(students);
   if (u.role === "admin" || (u.role === "teacher" && (c.owner_id === u.id ||
       get("SELECT 1 FROM course_members WHERE course_id=? AND user_id=? AND role='teacher' AND status='approved'", [c.id, u.id])))) {
     for (const s of all(
@@ -46,7 +47,10 @@ export function courseCard(u: User, c: Row): Row {
        WHERE cm.course_id=? AND cm.role='student' AND cm.status='approved' AND us.role='student' AND us.status<>'disabled'`,
       [c.id],
     )) {
-      if (!students.includes(s.user_id) && (!s.class_id || classes.some((cl) => cl.id === s.class_id))) students.push(s.user_id);
+      if (!studentIds.has(s.user_id) && (!s.class_id || classes.some((cl) => cl.id === s.class_id))) {
+        studentIds.add(s.user_id);
+        students.push(s.user_id);
+      }
     }
   }
   let progress = 0;
@@ -67,7 +71,11 @@ export function courseCard(u: User, c: Row): Row {
     }
   }
   const extra = courseInfo(c);
-  const terms = uniq([c.term, ...classes.map((cl) => get("SELECT term FROM classes WHERE id=?", [cl.id])?.term)].filter(Boolean));
+  const classIds = classes.map((cl) => cl.id);
+  const classTerms = classIds.length
+    ? all(`SELECT term FROM classes WHERE id IN (${marks(classIds)})`, classIds).map((row) => row.term)
+    : [];
+  const terms = uniq([c.term, ...classTerms].filter(Boolean));
   return {
     ...c,
     hours: extra.hours ?? null,

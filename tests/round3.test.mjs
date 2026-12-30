@@ -124,6 +124,20 @@ test("legacy grading records are backfilled without changing the stored score", 
   assert.equal(Array.isArray(grading.items) && grading.items.length > 0, true);
 });
 
+test("staff grade list still reports whether a returned page can be reviewed", async () => {
+  const page = await dispatch(teacher, "grades.list", { page_size: 20 });
+  assert.ok(Array.isArray(page.items));
+  for (const row of page.items) {
+    if (["submitted", "graded"].includes(row.status)) {
+      assert.equal(typeof row.ready, "boolean");
+      assert.equal(typeof row.pending_items, "number");
+    }
+  }
+  const dash = await dispatch(teacher, "dashboard.get", {});
+  assert.ok(Array.isArray(dash.homework));
+  assert.ok(dash.homework.every((h) => h.stats && typeof h.stats.total === "number"));
+});
+
 test("read cache survives await inside one scope", async () => {
   db.run("INSERT OR REPLACE INTO platform_meta(key,value) VALUES ('cache_probe','1')");
   let reads = 0;

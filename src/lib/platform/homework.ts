@@ -8,7 +8,7 @@ import {
   resultsOf, cleanupTaskGrading,
 } from "./grading-core";
 import {
-  avg, bool, canSeeTask, courseIds, courseName, date, directCourseStudents, ids, J, marks, must, normalizeAnswers,
+  avg, bool, canSeeTask, courseIds, courseName, date, directCourseStudents, groupBy, ids, J, marks, must, normalizeAnswers,
   num, ok, overdue, requireTask, round, setTaskClasses, targets, taskClassIds, taskStudents,
   text, uniq, visibleTaskClasses, type Handlers,
 } from "./util";
@@ -77,7 +77,7 @@ function teacherSubmissionSummary(view: Row): Row {
   };
 }
 
-export function homeworkItem(u: User, h: Row): Row {
+export function homeworkItem(u: User, h: Row, known?: { submission?: Row | null; submissions?: Row[] }): Row {
   const { questions_json, attachments_json, ...rest } = h;
   const questions = parse<Question[]>(questions_json, []);
   const out: Row = {
@@ -92,12 +92,12 @@ export function homeworkItem(u: User, h: Row): Row {
     stats: null,
   };
   if (u.role === "student") {
-    const s = get("SELECT * FROM submissions WHERE homework_id=? AND user_id=?", [h.id, u.id]);
-    out.submission = s ? submissionView(u, s) : null;
+    const s = known && "submission" in known ? known.submission : get("SELECT * FROM submissions WHERE homework_id=? AND user_id=?", [h.id, u.id]);
+    out.submission = s ? submissionView(u, s, { homework: h }) : null;
   } else {
     const students = taskStudents(u, "homework", h);
     const allowed = new Set(students.map((s) => s.id));
-    const subs = all("SELECT user_id,status,score,reviewed_at,released_at FROM submissions WHERE homework_id=?", [h.id]).filter((s) => allowed.has(s.user_id));
+    const subs = (known?.submissions || all("SELECT user_id,status,score,reviewed_at,released_at FROM submissions WHERE homework_id=?", [h.id])).filter((s) => allowed.has(s.user_id));
     const submitted = subs.filter((s) => ["submitted", "graded"].includes(s.status)).length;
     const graded = subs.filter((s) => s.status === "graded");
     out.stats = {
@@ -161,11 +161,18 @@ export const homeworkHandlers: Handlers = {
     const cs = courseIds(u, p.course_id);
     if (p.class_id) classAccess(u, String(p.class_id));
     if (!cs.length) return [];
-    const rows = all(`SELECT * FROM homework WHERE course_id IN (${marks(cs)}) ORDER BY created_at DESC,rowid DESC`, cs);
-    return rows
+    const rows = all(`SELECT * FROM homework WHERE course_id IN (${marks(cs)}) ORDER BY created_at DESC,rowid DESC`, cs)
       .filter((h) => canSeeTask(u, "homework", h))
-      .filter((h) => !p.class_id || taskClassIds("homework", h.id).includes(String(p.class_id)))
-      .map((h) => homeworkItem(u, h))
+      .filter((h) => !p.class_id || taskClassIds("homework", h.id).includes(String(p.class_id)));
+    const homeworkIds = rows.map((h) => h.id as string);
+    const studentSubs = u.role === "student" && homeworkIds.length
+      ? new Map(all(`SELECT * FROM submissions WHERE user_id=? AND homework_id IN (${marks(homeworkIds)})`, [u.id, ...homeworkIds]).map((s) => [s.homework_id as string, s]))
+      : null;
+    const staffSubs = u.role !== "student" && homeworkIds.length
+      ? groupBy(all(`SELECT homework_id,user_id,status,score,reviewed_at,released_at FROM submissions WHERE homework_id IN (${marks(homeworkIds)})`, homeworkIds), (s) => s.homework_id)
+      : null;
+    return rows
+      .map((h) => homeworkItem(u, h, studentSubs ? { submission: studentSubs.get(h.id) || null } : staffSubs ? { submissions: staffSubs.get(h.id) || [] } : undefined))
       .filter((h) => {
         if (!p.status || p.status === "all") return true;
         if (u.role === "student") {

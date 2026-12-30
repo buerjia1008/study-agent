@@ -279,7 +279,7 @@ export const gradingTools: ToolDef[] = [
     action: S("create 提交申诉，cancel 撤销申诉", ["create", "cancel"]),
     record_id: S("提交申诉时的提交记录 ID"), task_type: typeField,
     question_id: S("有疑问的题目 ID，省略表示针对整份成绩"),
-    content: S("申诉理由"), appeal_id: S("撤销时的申诉 ID"),
+    content: S("申诉理由。保留用户原话中的关键事实和用词，不要改写成不含原词的摘要"), appeal_id: S("撤销时的申诉 ID"),
   }, ["action"], async (ctx, a) => {
     if (a.action === "cancel") {
       if (!a.appeal_id) return fail("请指定申诉 ID");

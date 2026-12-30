@@ -1,7 +1,7 @@
 import { createHmac, randomBytes, scrypt, scryptSync, timingSafeEqual } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { tx, all, fail, get, insert, now, storageDir, uid, type Row } from "./db";
+import { tx, all, fail, get, insert, now, requestMemo, storageDir, uid, type Row } from "./db";
 
 export type User = {
   id: string;
@@ -232,14 +232,16 @@ export function checkTargets(u: User, courseId: string, classIds: string[]): str
 }
 export function classStudents(classIds: string[]): Row[] {
   if (!classIds.length) return [];
-  const marks = classIds.map(() => "?").join(",");
-  return all(
-    `SELECT DISTINCT u.id,u.username,u.real_name,u.student_no,u.department,m.class_id,c.name AS class_name
-     FROM class_members m JOIN users u ON u.id=m.user_id JOIN classes c ON c.id=m.class_id
-     WHERE m.status='active' AND u.role='student' AND u.status<>'disabled' AND m.class_id IN (${marks})
-     ORDER BY u.student_no,u.real_name`,
-    classIds,
-  );
+  return requestMemo(`classStudents:${classIds.join(",")}`, () => {
+    const marks = classIds.map(() => "?").join(",");
+    return all(
+      `SELECT DISTINCT u.id,u.username,u.real_name,u.student_no,u.department,m.class_id,c.name AS class_name
+       FROM class_members m JOIN users u ON u.id=m.user_id JOIN classes c ON c.id=m.class_id
+       WHERE m.status='active' AND u.role='student' AND u.status<>'disabled' AND m.class_id IN (${marks})
+       ORDER BY u.student_no,u.real_name`,
+      classIds,
+    );
+  });
 }
 export function notify(userIds: string[], title: string, content = "", link = "") {
   if (!userIds.length) return;

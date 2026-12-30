@@ -88,7 +88,7 @@ export function attemptView(a: Row, t: Row, viewer?: User): Row {
   return out;
 }
 
-export function assessmentItem(u: User, a: Row): Row {
+export function assessmentItem(u: User, a: Row, known?: { attempt?: Row | null; latest?: Map<string, Row> }): Row {
   const { questions_json, config_json, ...rest } = a;
   const qs = parse<Question[]>(questions_json, []);
   const out: Row = {
@@ -105,12 +105,12 @@ export function assessmentItem(u: User, a: Row): Row {
     not_started: notStarted("assessment", a),
   };
   if (u.role === "student") {
-    const t = latestAttempt(a.id, u.id);
+    const t = known && "attempt" in known ? known.attempt : latestAttempt(a.id, u.id);
     out.attempt = t ? attemptView(a, t, u) : null;
   } else {
     const students = taskStudents(u, "assessment", a);
     const allowed = new Set(students.map((s) => s.id));
-    const byUser = latestAttempts(a.id, "user_id,status,score,released_at");
+    const byUser = known?.latest || latestAttempts(a.id, "user_id,status,score,released_at");
     const latest = students.map((s) => byUser.get(s.id)).filter(Boolean) as Row[];
     const submitted = latest.filter((t) => !["in_progress", "returned"].includes(t.status) && allowed.has(t.user_id));
     const graded = submitted.filter((t) => t.status === "graded");
@@ -244,13 +244,24 @@ export const assessmentHandlers: Handlers = {
     const cs = courseIds(u, p.course_id);
     if (p.class_id) classAccess(u, String(p.class_id));
     if (!cs.length) return [];
-    return all(
+    const rows = all(
       `SELECT * FROM assessments WHERE course_id IN (${marks(cs)}) ${p.kind ? "AND kind=?" : ""} ORDER BY created_at DESC,rowid DESC`,
       p.kind ? [...cs, String(p.kind)] : cs,
     )
       .filter((a) => canSeeTask(u, "assessment", a))
-      .filter((a) => !p.class_id || taskClassIds("assessment", a.id).includes(String(p.class_id)))
-      .map((a) => assessmentItem(u, a));
+      .filter((a) => !p.class_id || taskClassIds("assessment", a.id).includes(String(p.class_id)));
+    const ids = rows.map((a) => a.id as string);
+    if (u.role === "student") {
+      const latest = new Map<string, Row>();
+      if (ids.length) {
+        for (const row of all(
+          `SELECT * FROM attempts WHERE user_id=? AND assessment_id IN (${marks(ids)}) ORDER BY started_at ASC,rowid ASC`,
+          [u.id, ...ids],
+        )) latest.set(row.assessment_id, row);
+      }
+      return rows.map((a) => assessmentItem(u, a, { attempt: latest.get(a.id) || null }));
+    }
+    return rows.map((a) => assessmentItem(u, a));
   },
   "assessments.get": (u, p) => {
     const a = requireTask(u, "assessment", p.id);

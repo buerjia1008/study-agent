@@ -54,11 +54,9 @@ function collect(u: User, p: Row) {
       };
       tasks.push(taskInfo);
 
-      const columns = u.role === "student"
-        ? (kind === "homework"
-          ? "id,user_id,status,score,late,submitted_at,reviewed_at,released_at"
-          : "id,user_id,status,score,submitted_at,reviewed_at,released_at")
-        : gradingSelect(kind);
+      const columns = kind === "homework"
+        ? "id,user_id,status,score,late,submitted_at,reviewed_at,released_at"
+        : "id,user_id,status,score,submitted_at,reviewed_at,released_at";
       const allRecords = u.role === "student"
         ? all(`SELECT ${columns} FROM ${recordTable(kind)} WHERE ${taskColumn(kind)}=? AND user_id=? ORDER BY rowid DESC`, [task.id, u.id])
         : all(`SELECT ${columns} FROM ${recordTable(kind)} WHERE ${taskColumn(kind)}=? ORDER BY rowid DESC`, [task.id]);
@@ -67,7 +65,6 @@ function collect(u: User, p: Row) {
         : taskStudents(u, kind, task);
 
       const byUser = groupBy(allRecords, (r) => r.user_id);
-      if (kind === "assessment" && isStaff(u)) prefetchAttemptFeedback(allRecords.map((r) => r.id));
       const staff = isStaff(u);
       const link = taskLink(kind, task);
       for (const s of students) {
@@ -84,13 +81,6 @@ function collect(u: User, p: Row) {
           const studentHidden = u.role === "student" && !released;
           let score: number | null = r?.score == null ? null : Number(r.score);
           if (studentHidden || !r || ["draft", "in_progress", "returned"].includes(r.status)) score = null;
-          let ready = false;
-          let pendingItems = 0;
-          if (staff && r && ["submitted", "graded"].includes(r.status)) {
-            const g = readGrading(kind, task, r);
-            ready = completeGrading(g);
-            pendingItems = g.total_override != null ? 0 : g.items.filter((i) => i.score == null).length;
-          }
           if (u.role === "student" && state === "reviewed") state = "pending_review";
           rows.push({
             key: `${kind}:${task.id}:${s.id}:${r?.id || "none"}`,
@@ -105,7 +95,7 @@ function collect(u: User, p: Row) {
             late: Boolean(r?.late),
             submitted_at: r?.submitted_at || null,
             released_at: released ? r?.released_at || null : null,
-            ...(staff ? { reviewed_at: r?.reviewed_at || null, ready, pending_items: pendingItems } : {}),
+            ...(staff ? { reviewed_at: r?.reviewed_at || null, ready: false, pending_items: 0 } : {}),
             self_practice: self,
             link,
           });
@@ -152,6 +142,28 @@ function filtered(u: User, p: Row) {
     }
   });
   return { list, counts, tasks };
+}
+
+function fillGradeReady(items: Row[]) {
+  for (const kind of ["homework", "assessment"] as TaskKind[]) {
+    const ids = items
+      .filter((r) => r.task_type === kind && r.record_id && ["submitted", "graded"].includes(r.status))
+      .map((r) => r.record_id as string);
+    if (!ids.length) continue;
+    const records = new Map(all(`SELECT ${gradingSelect(kind)} FROM ${recordTable(kind)} WHERE id IN (${marks(ids)})`, ids).map((r) => [r.id as string, r]));
+    if (kind === "assessment") prefetchAttemptFeedback(ids);
+    const tasks = new Map<string, Row>();
+    for (const item of items) {
+      if (item.task_type !== kind || !item.record_id || !["submitted", "graded"].includes(item.status)) continue;
+      const record = records.get(item.record_id);
+      if (!record) continue;
+      const task = tasks.get(item.task_id) || must(taskTable(kind), item.task_id, kind === "homework" ? "作业" : "测评");
+      tasks.set(item.task_id, task);
+      const g = readGrading(kind, task, record);
+      item.ready = completeGrading(g);
+      item.pending_items = g.total_override != null ? 0 : g.items.filter((i) => i.score == null).length;
+    }
+  }
 }
 
 function statistics(list: Row[]) {
@@ -334,7 +346,9 @@ export const gradebookHandlers: Handlers = {
 
   "grades.list": (u, p) => {
     const { list, counts, tasks } = filtered(u, p);
-    return { ...paginate(list, p, 20), counts, stats: statistics(list), tasks };
+    const page = paginate(list, p, 20);
+    if (isStaff(u)) fillGradeReady(page.items);
+    return { ...page, counts, stats: statistics(list), tasks };
   },
 
   "grades.export": (u, p) => {

@@ -197,7 +197,7 @@ function stmt(sql: string): StatementSync {
 // Read memoization lives for one request, including across await. AsyncLocalStorage
 // keeps concurrent requests from sharing or clearing each other's cache. Any write
 // on this connection (detected through total_changes) or rollback discards it.
-type ReadScope = { cache: Map<string, any>; changes: number };
+type ReadScope = { cache: Map<string, any>; memo: Map<string, any>; changes: number };
 const scopes = new AsyncLocalStorage<ReadScope>();
 let changeStmt: StatementSync | undefined;
 function totalChanges(): number {
@@ -207,9 +207,27 @@ function totalChanges(): number {
 function currentScope(): ReadScope | undefined {
   return process.env.DB_READ_CACHE === "0" ? undefined : scopes.getStore();
 }
+function clearScope(scope: ReadScope | undefined) {
+  scope?.cache.clear();
+  scope?.memo.clear();
+}
 export function readScope<T>(fn: () => T): T {
   if (currentScope() || process.env.DB_READ_CACHE === "0") return fn();
-  return scopes.run({ cache: new Map(), changes: -1 }, fn);
+  return scopes.run({ cache: new Map(), memo: new Map(), changes: -1 }, fn);
+}
+/** Reuse a computed value for the rest of this request. Writes discard it with the read cache. */
+export function requestMemo<T>(key: string, fn: () => T): T {
+  const scope = currentScope();
+  if (!scope) return fn();
+  const n = totalChanges();
+  if (n !== scope.changes) {
+    clearScope(scope);
+    scope.changes = n;
+  }
+  if (scope.memo.has(key)) return scope.memo.get(key) as T;
+  const value = fn();
+  scope.memo.set(key, value);
+  return value;
 }
 function cacheKey(kind: string, sql: string, params: any[]): string | null {
   const scope = currentScope();
@@ -217,7 +235,7 @@ function cacheKey(kind: string, sql: string, params: any[]): string | null {
   for (const p of params) if (p !== null && typeof p === "object") return null;
   const n = totalChanges();
   if (n !== scope.changes) {
-    scope.cache.clear();
+    clearScope(scope);
     scope.changes = n;
   }
   return kind + sql + "\0" + JSON.stringify(params);
@@ -250,7 +268,7 @@ export function get<T = Row>(sql: string, params: unknown[] = []): T | undefined
   return r ? ({ ...r } as T) : undefined;
 }
 export function run(sql: string, params: unknown[] = []) {
-  currentScope()?.cache.clear();
+  clearScope(currentScope());
   return stmt(sql).run(...clean(params));
 }
 export function insert(table: string, values: Row): Row {
@@ -283,7 +301,7 @@ export function tx<T>(fn: () => T): T {
     return result;
   } catch (e) {
     db.exec(outer ? "ROLLBACK" : `ROLLBACK TO ${sp}; RELEASE ${sp}`);
-    currentScope()?.cache.clear();
+    clearScope(currentScope());
     depth--;
     throw e;
   }

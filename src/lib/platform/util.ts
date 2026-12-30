@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { createHash } from "node:crypto";
-import { all, dataDir, fail, get, getDb, parse, type Row } from "../core/db";
+import { all, dataDir, fail, get, getDb, parse, requestMemo, type Row } from "../core/db";
 import {
   accessibleClasses,
   accessibleCourses,
@@ -158,24 +158,25 @@ export function canReadCourse(u: User, id?: string | null): boolean {
 
 /** Classes of a course that the user is allowed to teach. */
 export function teachingClasses(u: User, courseId: string): Row[] {
-  if (u.role === "admin")
+  return requestMemo(`teaching:${u.role}:${u.id}:${courseId}`, () => {
+    if (u.role === "admin")
+      return all(
+        "SELECT c.* FROM classes c JOIN class_courses cc ON cc.class_id=c.id WHERE cc.course_id=? ORDER BY c.created_at,c.name",
+        [courseId],
+      );
+    if (u.role !== "teacher" || !isActiveUser(u)) return [];
     return all(
-      "SELECT c.* FROM classes c JOIN class_courses cc ON cc.class_id=c.id WHERE cc.course_id=? ORDER BY c.created_at,c.name",
-      [courseId],
+      `SELECT c.* FROM classes c JOIN class_courses cc ON cc.class_id=c.id
+       WHERE cc.course_id=? AND (cc.teacher_id=? OR EXISTS(SELECT 1 FROM courses co WHERE co.id=cc.course_id AND co.owner_id=?)
+         OR EXISTS(SELECT 1 FROM course_members cm WHERE cm.course_id=cc.course_id AND cm.user_id=? AND cm.role='teacher'
+                   AND cm.status='approved' AND (cm.class_id IS NULL OR cm.class_id='' OR cm.class_id=cc.class_id)))
+       ORDER BY c.created_at,c.name`,
+      [courseId, u.id, u.id, u.id],
     );
-  if (u.role !== "teacher" || !isActiveUser(u)) return [];
-  return all(
-    `SELECT c.* FROM classes c JOIN class_courses cc ON cc.class_id=c.id
-     WHERE cc.course_id=? AND (cc.teacher_id=? OR EXISTS(SELECT 1 FROM courses co WHERE co.id=cc.course_id AND co.owner_id=?)
-       OR EXISTS(SELECT 1 FROM course_members cm WHERE cm.course_id=cc.course_id AND cm.user_id=? AND cm.role='teacher'
-                 AND cm.status='approved' AND (cm.class_id IS NULL OR cm.class_id='' OR cm.class_id=cc.class_id)))
-     ORDER BY c.created_at,c.name`,
-    [courseId, u.id, u.id, u.id],
-  );
+  });
 }
-
 export function directCourseStudents(courseId: string): Row[] {
-  return all(
+  return requestMemo(`direct:${courseId}`, () => all(
     `SELECT u.id,u.username,u.real_name,u.student_no,u.department,cm.class_id,
             COALESCE(c.name,'课程直属学生') AS class_name,1 AS direct
      FROM course_members cm JOIN users u ON u.id=cm.user_id
@@ -183,8 +184,9 @@ export function directCourseStudents(courseId: string): Row[] {
      WHERE cm.course_id=? AND cm.role='student' AND cm.status='approved' AND u.role='student'
      ORDER BY u.student_no,u.real_name`,
     [courseId],
-  );
+  ));
 }
+
 
 function directTaskStudents(u: User, kind: TaskKind, task: Row): Row[] {
   const classes = taskClassIds(kind, task.id);
@@ -223,8 +225,10 @@ function taskTables(kind: TaskKind) {
     : { table: "assessment_classes", col: "assessment_id" };
 }
 export function taskClassIds(kind: TaskKind, id: string): string[] {
-  const t = taskTables(kind);
-  return all(`SELECT class_id FROM ${t.table} WHERE ${t.col}=?`, [id]).map((r) => r.class_id);
+  return requestMemo(`taskClass:${kind}:${id}`, () => {
+    const t = taskTables(kind);
+    return all(`SELECT class_id FROM ${t.table} WHERE ${t.col}=?`, [id]).map((r) => r.class_id);
+  });
 }
 export function setTaskClasses(kind: TaskKind, id: string, classIds: string[]) {
   const t = taskTables(kind);
@@ -255,19 +259,21 @@ export function visibleTaskClasses(u: User, kind: TaskKind, task: Row): Row[] {
   return all(`SELECT id,name FROM classes WHERE id IN (${marks(list)}) ORDER BY created_at,name`, list);
 }
 export function taskStudents(u: User, kind: TaskKind, task: Row): Row[] {
-  const list = [
-    ...classStudents(visibleTaskClasses(u, kind, task).map((c) => c.id)),
-    ...directTaskStudents(u, kind, task),
-  ];
-  const excluded = new Set(
-    all(
-      `SELECT cm.user_id FROM course_members cm WHERE cm.course_id=? AND cm.role='student' AND cm.status<>'approved'
-       UNION SELECT id FROM users WHERE status='disabled'`,
-      [task.course_id],
-    ).map((r) => r.user_id),
-  );
-  const seen = new Set<string>();
-  return list.filter((s) => !excluded.has(s.id) && (seen.has(s.id) ? false : (seen.add(s.id), true)));
+  return requestMemo(`taskStudents:${u.role}:${u.id}:${kind}:${task.id}`, () => {
+    const list = [
+      ...classStudents(visibleTaskClasses(u, kind, task).map((c) => c.id)),
+      ...directTaskStudents(u, kind, task),
+    ];
+    const excluded = new Set(
+      requestMemo(`excluded:${task.course_id}`, () => all(
+        `SELECT cm.user_id FROM course_members cm WHERE cm.course_id=? AND cm.role='student' AND cm.status<>'approved'
+         UNION SELECT id FROM users WHERE status='disabled'`,
+        [task.course_id],
+      )).map((r) => r.user_id),
+    );
+    const seen = new Set<string>();
+    return list.filter((s) => !excluded.has(s.id) && (seen.has(s.id) ? false : (seen.add(s.id), true)));
+  });
 }
 /** Latest attempt per student for one assessment, loaded in a single query. */
 export function latestAttempts(assessmentId: string, columns = "*", userId?: string): Map<string, Row> {
@@ -288,6 +294,9 @@ export function groupBy<T>(list: T[], key: (x: T) => string): Map<string, T[]> {
 }
 
 export function canSeeTask(u: User, kind: TaskKind, task: Row): boolean {
+  return requestMemo(`canSee:${u.role}:${u.id}:${kind}:${task.id}:${task.status}:${task.course_id}`, () => canSeeTaskNow(u, kind, task));
+}
+function canSeeTaskNow(u: User, kind: TaskKind, task: Row): boolean {
   if (!canReadCourse(u, task.course_id)) return false;
   if (u.role === "admin") return true;
   if (kind === "assessment" && (task.kind === "practice" || parse<Row>(task.config_json, {}).self_chapter)) {

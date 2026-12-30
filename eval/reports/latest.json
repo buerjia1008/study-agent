@@ -1505,7 +1505,7 @@
     }
   },
   "rpc_profile": {
-    "measured_at": "2026-12-29T09:07:36.656Z",
+    "measured_at": "2026-12-30T01:51:58.967Z",
     "scale": {
       "students": 600,
       "classes": 12,
@@ -1516,62 +1516,62 @@
       "questions": 1106,
       "chunks": 2993
     },
-    "weighted_mean_ms": 3.92,
+    "weighted_mean_ms": 3.38,
     "actions": {
       "student:session.me": {
-        "ms": 1.61,
+        "ms": 1.43,
         "queries": 36
       },
       "student:dashboard.get": {
-        "ms": 6.93,
-        "queries": 121
+        "ms": 6.54,
+        "queries": 102
       },
       "student:courses.list": {
-        "ms": 1.19,
+        "ms": 1.21,
         "queries": 31
       },
       "student:homework.list": {
-        "ms": 1.41,
-        "queries": 43
+        "ms": 1.34,
+        "queries": 32
       },
       "student:assessments.list": {
-        "ms": 2.46,
-        "queries": 50
+        "ms": 2.13,
+        "queries": 42
       },
       "student:courses.get": {
-        "ms": 1.79,
+        "ms": 1.99,
         "queries": 32
       },
       "student:questions.list": {
-        "ms": 5.15,
+        "ms": 5.51,
         "queries": 23
       },
       "student:notifications.list": {
-        "ms": 0.06,
+        "ms": 0.07,
         "queries": 3
       },
       "student:wrong.list": {
-        "ms": 1.35,
+        "ms": 1.49,
         "queries": 45
       },
       "student:analytics.get": {
-        "ms": 1.63,
-        "queries": 32
+        "ms": 1.65,
+        "queries": 31
       },
       "student:notes.list": {
         "ms": 0.14,
         "queries": 4
       },
       "student:events.list": {
-        "ms": 0.06,
+        "ms": 0.07,
         "queries": 3
       },
       "student:announcements.list": {
-        "ms": 0.25,
+        "ms": 0.24,
         "queries": 9
       },
       "student:discussions.list": {
-        "ms": 0.28,
+        "ms": 0.23,
         "queries": 9
       },
       "student:files.list": {
@@ -1579,43 +1579,43 @@
         "queries": 5
       },
       "student:grades.list": {
-        "ms": 2.12,
+        "ms": 2.38,
         "queries": 59
       },
       "student:knowledge.graph": {
-        "ms": 1.05,
-        "queries": 23
+        "ms": 1.21,
+        "queries": 22
       },
       "student:notes.save": {
-        "ms": 0.16,
+        "ms": 0.19,
         "queries": 6
       },
       "student:files.progress": {
-        "ms": 0.49,
+        "ms": 0.4,
         "queries": 10
       },
       "student:homework.get": {
-        "ms": 0.74,
+        "ms": 0.7,
         "queries": 25
       },
       "teacher:dashboard.get": {
-        "ms": 83.51,
-        "queries": 121
+        "ms": 65.87,
+        "queries": 101
       },
       "teacher:homework.list": {
-        "ms": 27.56,
-        "queries": 50
+        "ms": 22.54,
+        "queries": 42
       },
       "teacher:analytics.get": {
-        "ms": 68.98,
-        "queries": 39
+        "ms": 60.34,
+        "queries": 38
       },
       "teacher:grades.list": {
-        "ms": 52.72,
+        "ms": 28.07,
         "queries": 33
       },
       "teacher:classes.list": {
-        "ms": 1.3,
+        "ms": 1.32,
         "queries": 50
       }
     }
@@ -1871,7 +1871,7 @@
     }
   },
   "load_test": {
-    "measured_at": "2026-12-29T01:55:55.081Z",
+    "measured_at": "2026-12-30T02:01:00.199Z",
     "environment": {
       "cpu": "AMD Ryzen 7 4800H with Radeon Graphics",
       "cores": 16,
@@ -1893,79 +1893,79 @@
     "mixed": [
       {
         "concurrency": 10,
-        "requests": 2210,
-        "rps": 146.8,
-        "avg_ms": 67.9,
-        "p50_ms": 45.15,
-        "p95_ms": 162.57,
-        "p99_ms": 220.93,
-        "max_ms": 273.7,
+        "requests": 2896,
+        "rps": 192.3,
+        "avg_ms": 51.8,
+        "p50_ms": 39.21,
+        "p95_ms": 113.52,
+        "p99_ms": 145.06,
+        "max_ms": 172.8,
         "error_rate": 0
       },
       {
         "concurrency": 50,
-        "requests": 2646,
-        "rps": 173.9,
-        "avg_ms": 286.2,
-        "p50_ms": 279.75,
-        "p95_ms": 431.46,
-        "p99_ms": 511.02,
-        "max_ms": 640.3,
+        "requests": 3201,
+        "rps": 208.3,
+        "avg_ms": 237.1,
+        "p50_ms": 228.13,
+        "p95_ms": 361.36,
+        "p99_ms": 440.09,
+        "max_ms": 505.4,
         "error_rate": 0
       },
       {
         "concurrency": 100,
-        "requests": 2480,
-        "rps": 152.8,
-        "avg_ms": 626.8,
-        "p50_ms": 632.3,
-        "p95_ms": 921.67,
-        "p99_ms": 1232.97,
-        "max_ms": 1303,
+        "requests": 3259,
+        "rps": 212.2,
+        "avg_ms": 465.3,
+        "p50_ms": 461.32,
+        "p95_ms": 667.18,
+        "p99_ms": 720.61,
+        "max_ms": 1098.4,
         "error_rate": 0
       },
       {
         "concurrency": 200,
-        "requests": 1705,
-        "rps": 104.1,
-        "avg_ms": 1852.2,
-        "p50_ms": 1435.4,
-        "p95_ms": 3311.33,
-        "p99_ms": 6198.47,
-        "max_ms": 8085.2,
+        "requests": 3266,
+        "rps": 203.2,
+        "avg_ms": 951.1,
+        "p50_ms": 967.35,
+        "p95_ms": 1332.3,
+        "p99_ms": 2020.4,
+        "max_ms": 2811.7,
         "error_rate": 0
       }
     ],
     "burst_writes": {
       "requests": 200,
-      "rps": 453.8,
-      "avg_ms": 226,
-      "p50_ms": 245.24,
-      "p95_ms": 407.44,
-      "p99_ms": 432.96,
-      "max_ms": 435.9,
+      "rps": 591.6,
+      "avg_ms": 172.2,
+      "p50_ms": 182,
+      "p95_ms": 322.28,
+      "p99_ms": 332.26,
+      "max_ms": 334.9,
       "error_rate": 0
     },
     "retrieval_lexical": {
       "requests": 300,
-      "rps": 195.9,
-      "avg_ms": 237.5,
-      "p50_ms": 244.09,
-      "p95_ms": 279.18,
-      "p99_ms": 320.81,
-      "max_ms": 329.9,
+      "rps": 258.2,
+      "avg_ms": 178.8,
+      "p50_ms": 182.95,
+      "p95_ms": 234.92,
+      "p99_ms": 253.74,
+      "max_ms": 258.6,
       "error_rate": 0
     },
     "login_storm": {
       "requests": 100,
-      "rps": 89.9,
-      "avg_ms": 202.6,
-      "p50_ms": 218.24,
-      "p95_ms": 232.81,
-      "p99_ms": 235.93,
-      "max_ms": 238.1,
+      "rps": 95,
+      "avg_ms": 192.7,
+      "p50_ms": 203.84,
+      "p95_ms": 217.12,
+      "p99_ms": 234.68,
+      "max_ms": 240.1,
       "error_rate": 0,
-      "bystander_p95_ms": 6.78
+      "bystander_p95_ms": 6.26
     }
   },
   "rerank_exp_base": {

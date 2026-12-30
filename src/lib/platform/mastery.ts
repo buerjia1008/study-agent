@@ -3,7 +3,7 @@ import { classStudents, type User } from "../core/access";
 import { isSelfAssessment } from "./questions";
 import { gradingSelect, prefetchAttemptFeedback, readGrading, resultsOf } from "./grading-core";
 import {
-  canSeeTask, directCourseStudents, latestAttempts, marks, taskStudents, teachingClasses, uniq,
+  canSeeTask, directCourseStudents, groupBy, latestAttempts, marks, taskStudents, teachingClasses, uniq,
 } from "./util";
 
 export type MasteryObservation = {
@@ -71,18 +71,25 @@ export function collectMasteryObservations(u: User, courseIds: string[], classId
     studentsByCourse.set(cid, new Set(uniq(roster.map((s) => s.id as string))));
   }
 
-  const homeworks = all(`SELECT * FROM homework WHERE status<>'draft' AND course_id IN (${marks(courseIds)})`, courseIds);
+  const homeworks = all(`SELECT * FROM homework WHERE status<>'draft' AND course_id IN (${marks(courseIds)})`, courseIds)
+    .filter((h) => canSeeTask(u, "homework", h));
+  const homeworkIds = homeworks.map((h) => h.id as string);
+  const homeworkSubs = homeworkIds.length
+    ? groupBy(
+      u.role === "student"
+        ? all(`SELECT ${gradingSelect("homework")} FROM submissions WHERE user_id=? AND homework_id IN (${marks(homeworkIds)})`, [u.id, ...homeworkIds])
+        : all(`SELECT ${gradingSelect("homework")} FROM submissions WHERE homework_id IN (${marks(homeworkIds)})`, homeworkIds),
+      (s) => s.homework_id,
+    )
+    : new Map<string, Row[]>();
   for (const h of homeworks) {
-    if (!canSeeTask(u, "homework", h)) continue;
     let targets = u.role === "student" ? [u.id] : uniq(taskStudents(u, "homework", h).map((s) => s.id as string));
     if (classId) {
       const members = studentsByCourse.get(h.course_id) || new Set<string>();
       targets = targets.filter((id) => members.has(id));
     }
     if (u.role === "student") targets = targets.filter((id) => id === u.id);
-    const subs = new Map((u.role === "student"
-      ? all(`SELECT ${gradingSelect("homework")} FROM submissions WHERE homework_id=? AND user_id=?`, [h.id, u.id])
-      : all(`SELECT ${gradingSelect("homework")} FROM submissions WHERE homework_id=?`, [h.id])).map((s) => [s.user_id, s]));
+    const subs = new Map((homeworkSubs.get(h.id) || []).map((s) => [s.user_id, s]));
     const qs = indexQuestions(h.questions_json);
     if (!qs.size) continue;
     for (const sid of targets) {
